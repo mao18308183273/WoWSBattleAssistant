@@ -1,167 +1,202 @@
 using System;
 using System.Collections.Generic;
-using System.Linq;
 using System.Text;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Documents;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Threading;
 using WoWSBattleAssistant.Models;
+using WoWSBattleAssistant.Services;
 
 namespace WoWSBattleAssistant.Views;
 
 /// <summary>
-/// 双方战力对比悬浮窗。小尺寸可拖拽，开局自动显示双方战力总和；
-/// 单击展开每个玩家明细（玩家名 ↔ 舰船名 ↔ 战力），右键隐藏。
+/// 顶部战力条（紧凑版）。
+///
+/// 显示逻辑不在这里：什么时候显示由 <see cref="PowerOverlayPresenter"/> 决定
+/// （开局 90 秒 + 之后按住 ALT），这里只负责把 <see cref="PowerOverlayDisplay"/>
+/// 画出来，以及拖动/展开/右键隐藏/复制。
+///
+/// 兼容旧的 <see cref="UpdatePower"/> 入口：直接 new 本窗口的旧代码仍可工作。
 /// </summary>
 public partial class PowerOverlayWindow : Window
 {
+    private const double CollapsedHeight = 46;
+    private const double ExpandedHeight = 285;
+    private const double DragThreshold = 4;
+
     private bool _expanded;
     private bool _dragging;
     private Point _mouseDownPos;
-    private const double DragThreshold = 4; // 超过此距离才视为拖拽
+    private PowerOverlayDisplay _display = new();
 
-    /// <summary>最近一次加载的玩家战力数据（供"复制敌方战力"使用）</summary>
-    private System.Collections.Generic.List<PlayerThreatInfo> _lastInfos = new();
+    /// <summary>拖动结束（用于把 Left/Top 写回设置）。</summary>
+    public event Action? DragCompleted;
+
+    /// <summary>用户右键手动隐藏（Presenter 据此在本轮保持隐藏）。</summary>
+    public event Action? UserHidden;
 
     public PowerOverlayWindow()
     {
         InitializeComponent();
     }
 
-    /// <summary>更新战力数据（开局检测到新对局时调用）</summary>
+    // ================================================================ 渲染
+
+    /// <summary>由 Presenter 调用：渲染一次完整面板数据（平均 PR/胜率已按存活者算好）。</summary>
+    public void Render(PowerOverlayDisplay display)
+    {
+        _display = display;
+
+        TxtEnemyAlive.Text = display.EnemyAlive >= 0
+            ? $"敌方剩 {display.EnemyAlive} 人"
+            : "敌方 —";
+        Title = display.EnemyAlive >= 0
+            ? $"战力对比 · 敌方剩 {display.EnemyAlive} 人"
+            : "战力对比";
+
+        TxtTeam1Score.Text = FormatPr(display.Ally);
+        TxtTeam1Name.Text = FormatTeamLine(display.Ally, "我方");
+        TxtTeam2Score.Text = FormatPr(display.Enemy);
+        TxtTeam2Name.Text = FormatTeamLine(display.Enemy, "敌方");
+
+        RenderPlayerList(display.EnemyPlayers);
+        if (_expanded) Height = CalculateExpandedHeight(display.EnemyPlayers.Count);
+    }
+
+    /// <summary>兼容旧调用：把战绩查询结果直接转成显示数据（默认全员存活）。</summary>
     public void UpdatePower(IReadOnlyList<PlayerThreatInfo> infos)
     {
-        _lastInfos = infos.ToList();
+        Render(PowerOverlayDisplay.FromThreatInfos(infos));
+    }
 
-        var team1 = infos.Where(i => i.Relation == 0 || i.Relation == 1).ToList(); // 自己+队友
-        var team2 = infos.Where(i => i.Relation == 2).ToList();                    // 敌方
+    /// <summary>新对局：收起明细、恢复紧凑高度。</summary>
+    public void ResetForNewBattle()
+    {
+        _expanded = false;
+        DetailPanel.Visibility = Visibility.Collapsed;
+        Height = CollapsedHeight;
+    }
 
-        TxtTeam1Name.Text = $"我方 {team1.Count} 人";
-        TxtTeam2Name.Text = $"敌方 {team2.Count} 人";
-        TxtTeam1Score.Text = FormatScore(team1);
-        TxtTeam2Score.Text = FormatScore(team2);
+    private static string FormatPr(PowerTeamDisplay team)
+    {
+        if (team.AveragePr is not int pr) return "—";
+        return team.Partial ? $"~{pr}" : pr.ToString();
+    }
 
+    private static string FormatTeamLine(PowerTeamDisplay team, string label)
+    {
+        var rate = team.AverageWinRate is double wr ? $"{wr:0.0}%" : "—";
+        return $"{label} {team.Count} 人 · 胜率 {rate}";
+    }
+
+    private void RenderPlayerList(IReadOnlyList<PowerPlayerDisplay> players)
+    {
         PlayerListPanel.Children.Clear();
-        AddTeamSection("我方", team1, "#FF7EB8FF");
-        AddTeamSection("敌方", team2, "#FFFF7E7E");
-    }
 
-    private static string FormatScore(List<PlayerThreatInfo> list)
-    {
-        var values = list.Where(i => i.SearchHit == true && !i.HasError && i.PrValue > 0)
-                         .Select(i => (double)i.PrValue).ToList();
-        if (values.Count == 0) return "—";
-        var avg = (int)values.Average();
-        // 显示平均 PR，已命中的数量标注
-        return values.Count < list.Count ? $"~{avg}" : $"{avg}";
-    }
-
-    private void AddTeamSection(string title, List<PlayerThreatInfo> list, string colorHex)
-    {
-        var titleBlock = new TextBlock
+        if (players.Count == 0)
         {
-            Text = $"── {title}（{list.Count}）──",
-            Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString(colorHex)),
-            FontSize = 11, FontWeight = FontWeights.Bold, Margin = new Thickness(0, 4, 0, 2)
-        };
-        PlayerListPanel.Children.Add(titleBlock);
+            PlayerListPanel.Children.Add(new TextBlock
+            {
+                Text = "暂无敌方数据",
+                Foreground = new SolidColorBrush(Color.FromRgb(0x5D, 0x65, 0x75)),
+                FontSize = 8,
+                Margin = new Thickness(0, 2, 0, 0),
+            });
+            return;
+        }
 
-        foreach (var p in list)
-            PlayerListPanel.Children.Add(BuildPlayerLine(p));
+        foreach (var player in players)
+            PlayerListPanel.Children.Add(BuildPlayerLine(player));
     }
 
-    private static StackPanel BuildPlayerLine(PlayerThreatInfo p)
+    private static TextBlock BuildPlayerLine(PowerPlayerDisplay player)
     {
-        var wrap = new StackPanel { Margin = new Thickness(0, 2, 0, 2) };
-
-        // 第一行：玩家名 + 战力
-        var row = new StackPanel { Orientation = Orientation.Horizontal };
-        var name = new TextBlock
+        var muted = new SolidColorBrush(Color.FromRgb(0x6B, 0x73, 0x85));
+        var aliveBrush = new SolidColorBrush(Color.FromRgb(0xD6, 0xDB, 0xE6));
+        var text = new TextBlock
         {
-            Text = p.UserName,
-            Foreground = Brushes.White,
-            FontSize = 11,
+            FontSize = 8.5,
+            Margin = new Thickness(0, 1, 0, 1),
             TextTrimming = TextTrimming.CharacterEllipsis,
-            Width = 120
+            ToolTip = string.IsNullOrWhiteSpace(player.ShipName)
+                ? player.Name
+                : $"{player.Name} · {player.ShipName}",
         };
-        row.Children.Add(name);
+
+        text.Inlines.Add(new Run(player.IsAlive ? "● " : "○ ")
+        {
+            Foreground = player.IsAlive
+                ? new SolidColorBrush(Color.FromRgb(0x37, 0xD6, 0x7A))
+                : muted,
+        });
+
+        text.Inlines.Add(new Run(player.Name + "  ")
+        {
+            Foreground = player.IsAlive ? aliveBrush : muted,
+            FontWeight = FontWeights.SemiBold,
+            TextDecorations = player.IsAlive ? null : TextDecorations.Strikethrough,
+        });
 
         string stat;
         Brush statBrush;
-        if (p.HasError)
+        if (player.IsBot)
         {
-            stat = "查询失败"; statBrush = Brushes.OrangeRed;
+            stat = "AI";
+            statBrush = muted;
         }
-        else if (p.SearchHit == true)
+        else if (!player.HasStats || player.PrValue <= 0)
         {
-            stat = $"PR {p.PrValue} {p.PrName} · {p.WinRate:0.0}% · {p.Battles}场";
-            statBrush = p.PrValue >= 1500 ? Brushes.LightGreen : Brushes.Gray;
-        }
-        else if (p.SearchHit == false)
-        {
-            stat = "未搜到(疑人机)"; statBrush = Brushes.Gray;
+            stat = "无战绩";
+            statBrush = muted;
         }
         else
         {
-            stat = "未知"; statBrush = Brushes.Gray;
+            stat = $"PR {player.PrValue} · {player.WinRate:0.0}%";
+            statBrush = player.IsAlive && player.PrValue >= 1500
+                ? new SolidColorBrush(Color.FromRgb(0x86, 0xEF, 0xAC))
+                : muted;
         }
 
-        var statBlock = new TextBlock { Text = stat, Foreground = statBrush, FontSize = 10, VerticalAlignment = VerticalAlignment.Center };
-        row.Children.Add(statBlock);
-        wrap.Children.Add(row);
-
-        // 第二行：该玩家驾驶的舰船（与玩家名一一对应）
-        var shipBlock = new TextBlock
-        {
-            Text = string.IsNullOrEmpty(p.ShipName) ? "（未识别舰船）" : $"⚓ {p.ShipName}",
-            Foreground = new SolidColorBrush(Color.FromRgb(0x7E, 0xB8, 0xFF)),
-            FontSize = 10,
-            Margin = new Thickness(14, 0, 0, 0),
-            TextTrimming = TextTrimming.CharacterEllipsis
-        };
-        wrap.Children.Add(shipBlock);
-
-        return wrap;
+        text.Inlines.Add(new Run(stat) { Foreground = statBrush });
+        return text;
     }
 
-    // ===== 一键复制敌方战力（粘贴到游戏内聊天/微信，给队友提供支持）=====
+    // ================================================================ 一键复制（给队友/群聊）
 
     private void BtnCopyEnemy_Click(object sender, RoutedEventArgs e)
     {
-        var my = _lastInfos.Where(i => i.Relation == 0 || i.Relation == 1).ToList(); // 我方
-        var enemy = _lastInfos.Where(i => i.Relation == 2).ToList();                  // 敌方
-        if (my.Count + enemy.Count == 0)
+        var d = _display;
+        if (d.EnemyPlayers.Count == 0)
         {
-            SetCopyFeedback("暂无数据：请先开局并查询战力（主界面 ⚔）");
+            SetCopyFeedback("暂无数据：请先开局并查询战力");
             return;
         }
 
         var sb = new StringBuilder();
-
-        // 1) 双方战力对比（平均 PR，多少 VS 多少）
-        double? myAvg = AvgPr(my), enAvg = AvgPr(enemy);
-        string myTxt = myAvg.HasValue ? (HasUnknown(my) ? $"~{(int)myAvg}" : $"{(int)myAvg}") : "—";
-        string enTxt = enAvg.HasValue ? (HasUnknown(enemy) ? $"~{(int)enAvg}" : $"{(int)enAvg}") : "—";
-        sb.AppendLine($"【双方战力】我方 {myTxt} VS 敌方 {enTxt}");
-
-        // 2) 敌方清单：人名 ｜ 船 ｜ 战力（每人一行）
+        sb.AppendLine($"【双方战力】我方 {FormatPrPlain(d.Ally)} VS 敌方 {FormatPrPlain(d.Enemy)}" +
+                      $"（敌方剩 {d.EnemyAlive} 人 / 共 {d.EnemyTotal} 人）");
         sb.AppendLine("敌方：");
-        for (int i = 0; i < enemy.Count; i++)
+
+        for (int i = 0; i < d.EnemyPlayers.Count; i++)
         {
-            var p = enemy[i];
-            string stat = p.HasError ? "查询失败"
-                : p.SearchHit == true ? $"PR {p.PrValue}"
-                : p.SearchHit == false ? "未搜到" : "未查询";
-            var ship = string.IsNullOrEmpty(p.ShipName) ? "?" : p.ShipName;
-            sb.AppendLine($"{i + 1}. {p.UserName}｜{ship}｜{stat}");
+            var p = d.EnemyPlayers[i];
+            string stat = p.IsBot
+                ? "AI"
+                : p.HasStats && p.PrValue > 0
+                    ? $"PR {p.PrValue}｜胜率 {p.WinRate:0.0}%"
+                    : "无战绩";
+            string ship = string.IsNullOrWhiteSpace(p.ShipName) ? "?" : p.ShipName;
+            string dead = p.IsAlive ? string.Empty : "（已阵亡）";
+            sb.AppendLine($"{i + 1}. {p.Name}｜{ship}｜{stat}{dead}");
         }
 
         try
         {
             Clipboard.SetText(sb.ToString());
-            SetCopyFeedback($"✅ 已复制敌方 {enemy.Count} 人战力");
+            SetCopyFeedback($"✅ 已复制敌方 {d.EnemyPlayers.Count} 人战力");
         }
         catch (Exception ex)
         {
@@ -169,25 +204,13 @@ public partial class PowerOverlayWindow : Window
         }
     }
 
-    /// <summary>队伍平均 PR（仅统计查询命中且有值的玩家）</summary>
-    private static double? AvgPr(List<PlayerThreatInfo> list)
-    {
-        var vals = list.Where(i => i.SearchHit == true && !i.HasError && i.PrValue > 0)
-                       .Select(i => (double)i.PrValue).ToList();
-        return vals.Count == 0 ? (double?)null : vals.Average();
-    }
+    private static string FormatPrPlain(PowerTeamDisplay team)
+        => team.AveragePr is int pr ? (team.Partial ? $"~{pr}" : pr.ToString()) : "—";
 
-    /// <summary>队伍中是否还有未统计到的玩家（命中数 &lt; 总人数，平均 PR 加"~"）</summary>
-    private static bool HasUnknown(List<PlayerThreatInfo> list)
-    {
-        int counted = list.Count(i => i.SearchHit == true && !i.HasError && i.PrValue > 0);
-        return counted > 0 && counted < list.Count;
-    }
-
-    /// <summary>复制反馈：按钮文字短暂变化后恢复</summary>
+    /// <summary>复制反馈：按钮文字短暂变化后恢复。</summary>
     private void SetCopyFeedback(string text)
     {
-        var original = "📋 复制敌方战力";
+        const string original = "📋 复制";
         BtnCopyEnemy.Content = text;
         var timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2.2) };
         timer.Tick += (_, _) =>
@@ -198,7 +221,7 @@ public partial class PowerOverlayWindow : Window
         timer.Start();
     }
 
-    // ===== 交互：按下记录起点，松开判断是单击还是拖拽 =====
+    // ================================================================ 交互
 
     protected override void OnMouseLeftButtonDown(MouseButtonEventArgs e)
     {
@@ -210,36 +233,40 @@ public partial class PowerOverlayWindow : Window
     protected override void OnMouseMove(MouseEventArgs e)
     {
         base.OnMouseMove(e);
-        if (e.LeftButton == MouseButtonState.Pressed)
+        if (e.LeftButton != MouseButtonState.Pressed) return;
+
+        var pos = e.GetPosition(this);
+        if (!_dragging && (Math.Abs(pos.X - _mouseDownPos.X) > DragThreshold ||
+                           Math.Abs(pos.Y - _mouseDownPos.Y) > DragThreshold))
         {
-            var pos = e.GetPosition(this);
-            if (!_dragging && (Math.Abs(pos.X - _mouseDownPos.X) > DragThreshold ||
-                               Math.Abs(pos.Y - _mouseDownPos.Y) > DragThreshold))
-            {
-                _dragging = true; // 进入拖拽模式
-            }
-            if (_dragging)
-            {
-                Left += pos.X - _mouseDownPos.X;
-                Top += pos.Y - _mouseDownPos.Y;
-            }
+            _dragging = true;
+        }
+        if (_dragging)
+        {
+            Left += pos.X - _mouseDownPos.X;
+            Top += pos.Y - _mouseDownPos.Y;
         }
     }
 
     protected override void OnMouseLeftButtonUp(MouseButtonEventArgs e)
     {
         base.OnMouseLeftButtonUp(e);
-        if (!_dragging)
+        if (_dragging)
         {
-            ToggleExpand(); // 单击（未拖拽）→ 展开/收起
+            _dragging = false;
+            DragCompleted?.Invoke();
         }
-        _dragging = false;
+        else
+        {
+            ToggleExpand();
+        }
     }
 
     protected override void OnMouseRightButtonUp(MouseButtonEventArgs e)
     {
         base.OnMouseRightButtonUp(e);
-        Hide(); // 右键隐藏悬浮窗
+        Hide();
+        UserHidden?.Invoke();
     }
 
     private void ToggleExpand()
@@ -248,14 +275,16 @@ public partial class PowerOverlayWindow : Window
         if (_expanded)
         {
             DetailPanel.Visibility = Visibility.Visible;
-            DetailPanel.Height = double.NaN; // 自适应内容（受 ScrollViewer MaxHeight 限制）
-            Height = 320;
+            Height = CalculateExpandedHeight(_display.EnemyPlayers.Count);
         }
         else
         {
             DetailPanel.Visibility = Visibility.Collapsed;
-            DetailPanel.Height = 0;
-            Height = 64;
+            Height = CollapsedHeight;
         }
     }
+
+    /// <summary>展开高度跟着人数走：人少时不铺满一大块空面板。</summary>
+    private static double CalculateExpandedHeight(int playerCount)
+        => Math.Min(ExpandedHeight, 88 + Math.Max(0, playerCount) * 12);
 }

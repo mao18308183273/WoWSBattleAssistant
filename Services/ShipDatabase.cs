@@ -113,6 +113,183 @@ public sealed class ShipDatabase
     public JsonObject? TryGetByShipId(long shipId)
         => _byShipId.TryGetValue(shipId, out var obj) ? obj : null;
 
+    /// <summary>
+    /// 某艘船的防空能力（结构化）。shipId 未命中返回 null；
+    /// 船存在但数据缺失时返回各项为 0 的空档案，调用方不必再判空两次。
+    /// </summary>
+    public AntiAirProfile? GetAntiAir(long shipId)
+    {
+        var ship = TryGetByShipId(shipId);
+        return ship == null ? null : BuildAntiAirProfile(ship);
+    }
+
+    /// <summary>
+    /// 按船名取防空能力（支持 "VII 沙恩霍斯特" 这类等级前缀，复用 TryGetShip 的模糊匹配）。
+    /// 船名未命中返回 null。
+    /// </summary>
+    public AntiAirProfile? GetAntiAirByName(string? shipName)
+    {
+        var ship = TryGetShip(shipName);
+        return ship == null ? null : BuildAntiAirProfile(ship);
+    }
+
+    /// <summary>
+    /// 从一艘船的 JsonObject 提取防空档案。
+    /// 优先 profiles.default_profile（字段规整、带 power 评分），
+    /// 该分支没有可用炮组时才回退到 ship_info_list（老数据结构，通常只有炮名）。
+    /// </summary>
+    private static AntiAirProfile BuildAntiAirProfile(JsonObject ship)
+    {
+        var defaultProfile = ship["profiles"]?["default_profile"] as JsonObject;
+        if (defaultProfile != null)
+        {
+            var mounts = new List<AntiAirMount>();
+            if (defaultProfile["anti_aircraft"] is JsonArray aaArr)
+            {
+                foreach (var node in aaArr)
+                {
+                    if (node is not JsonObject m) continue;
+                    var range = ReadDouble(m["distance"]);
+                    mounts.Add(new AntiAirMount
+                    {
+                        Name = m["name"]?.ToString()?.Trim() ?? "",
+                        Guns = (int)Math.Round(ReadDouble(m["guns"])),
+                        // -1 在数据里表示"该炮组不提供射程"，对外统一成 0（未知/无）
+                        RangeKm = range > 0 ? range : 0,
+                        Dps = Math.Max(0, ReadDouble(m["avg_damage"])),
+                    });
+                }
+            }
+
+            if (mounts.Count > 0)
+            {
+                // anti_aircraft_max 是官方给的整船最外圈/总秒伤，个别版本炮组明细为 -1/null
+                // 时用它兜底，避免明明有数据却显示 0。
+                var maxNode = defaultProfile["anti_aircraft_max"] as JsonObject;
+                var maxRange = ReadDouble(maxNode?["distance"]);
+                var maxDps = ReadDouble(maxNode?["avg_damage"]);
+                var power = (int)Math.Round(ReadDouble(defaultProfile["power"]?["weaponry_anti_aircraft"]));
+                return FinishAntiAirProfile(mounts, maxRange, maxDps, power);
+            }
+        }
+
+        // 回退：ship_info_list 的 anti_aircraft 分项。实测这份数据大多只有炮名，
+        // 没有射程/秒伤，所以能给出的 RangeKm/Dps 常常是 0；至少保证炮组数量和名称可用。
+        return BuildAntiAirFromInfoList(ship);
+    }
+
+    private static AntiAirProfile BuildAntiAirFromInfoList(JsonObject ship)
+    {
+        var mounts = new List<AntiAirMount>();
+        var infoList = ship["ship_info_list"] as JsonArray;
+        var aaSection = infoList?.FirstOrDefault(s =>
+            s is JsonObject o && o["key"]?.ToString() == "anti_aircraft") as JsonObject;
+        var deploy = aaSection?["deploy_list"] as JsonArray;
+        if (deploy != null)
+        {
+            foreach (var dep in deploy)
+            {
+                if (dep is not JsonObject d) continue;
+                if (d["parameter_list"] is not JsonArray guns) continue;
+                foreach (var gun in guns)
+                {
+                    if (gun is not JsonObject g) continue;
+                    string name = "";
+                    double range = 0, dps = 0;
+
+                    // 参数既可能放在 value 数组，也可能放在 item_list，两处都扫一遍。
+                    foreach (var arrName in new[] { "value", "item_list" })
+                    {
+                        if (g[arrName] is not JsonArray entries) continue;
+                        foreach (var e in entries)
+                        {
+                            if (e is not JsonObject eo) continue;
+                            var key = eo["key"]?.ToString() ?? "";
+                            var val = eo["value"];
+                            if (key == "anti_aircraft_name")
+                                name = val?.ToString()?.Trim() ?? "";
+                            else if (key.Contains("distance", StringComparison.OrdinalIgnoreCase))
+                                range = ReadDouble(val);
+                            else if (key.Contains("damage", StringComparison.OrdinalIgnoreCase))
+                                dps = ReadDouble(val);
+                        }
+                    }
+
+                    if (string.IsNullOrEmpty(name)) continue;
+                    // 同名炮管并成一组，Guns 记录门数（profiles 的 guns 也是这个口径）
+                    var existing = mounts.FirstOrDefault(m =>
+                        string.Equals(m.Name, name, StringComparison.OrdinalIgnoreCase));
+                    if (existing == null)
+                    {
+                        mounts.Add(new AntiAirMount
+                        {
+                            Name = name,
+                            Guns = 1,
+                            RangeKm = range > 0 ? range : 0,
+                            Dps = Math.Max(0, dps),
+                        });
+                    }
+                    else
+                    {
+                        existing.Guns++;
+                        existing.RangeKm = Math.Max(existing.RangeKm, range > 0 ? range : 0);
+                        existing.Dps += Math.Max(0, dps);
+                    }
+                }
+            }
+        }
+
+        return FinishAntiAirProfile(mounts, 0, 0, 0);
+    }
+
+    private static AntiAirProfile FinishAntiAirProfile(
+        List<AntiAirMount> mounts, double fallbackRange, double fallbackDps, int power)
+    {
+        var profile = new AntiAirProfile
+        {
+            Mounts = mounts,
+            MountCount = mounts.Count,
+            PowerScore = Math.Clamp(power, 0, 100),
+        };
+
+        // 外圈射程取所有炮组的最大值；炮组明细没给时再用 anti_aircraft_max 的值。
+        var mountRange = mounts.Count > 0 ? mounts.Max(m => m.RangeKm) : 0;
+        profile.MaxRangeKm = Math.Max(mountRange, fallbackRange > 0 ? fallbackRange : 0);
+
+        // 总秒伤按需求定义为各炮组之和；明细全缺失时才用汇总值兜底。
+        var mountDps = mounts.Sum(m => m.Dps);
+        profile.TotalDps = mountDps > 0 ? mountDps : Math.Max(0, fallbackDps);
+
+        // ---- 绝对数值缺失时，用官方能力值反推量级，并标记为估值 ----
+        // 实测当前数据源 902 艘有炮组但 distance/avg_damage 全为 -1/null，
+        // 若不做这一步，航母建议会退化成"所有目标都无防空"，完全失去排序能力。
+        // 这里只是把"相对强弱"翻译成一个能代进物理公式的量级，
+        // 目的是让目标之间的**排序**正确，不追求绝对命中率。
+        if (profile.MaxRangeKm <= 0 && profile.TotalDps <= 0 && profile.PowerScore > 0)
+        {
+            double p = profile.PowerScore / 100.0;
+            // 射程：低防空约 3.0km，顶级防空约 7.0km（游戏内大中口径高炮的常见区间）
+            profile.MaxRangeKm = Math.Round(3.0 + 4.0 * p, 1);
+            // 秒伤：低防空约 20，顶级约 350（外圈总和量级）
+            profile.TotalDps = Math.Round(20 + 330 * p, 0);
+            profile.IsEstimated = true;
+        }
+
+        return profile;
+    }
+
+    /// <summary>宽松读取 JSON 数字（int/double/字符串都吃），缺失或非法返回 0。</summary>
+    private static double ReadDouble(JsonNode? node)
+    {
+        if (node is not JsonValue v) return 0;
+        if (v.TryGetValue<double>(out var d)) return d;
+        if (v.TryGetValue<int>(out var i)) return i;
+        if (v.TryGetValue<string>(out var s)
+            && double.TryParse(s, NumberStyles.Any, CultureInfo.InvariantCulture, out var parsed))
+            return parsed;
+        return 0;
+    }
+
     /// <summary>按游戏内 shipId 获取显示名称（"vlevel name" 格式，如 "X 大选帝侯"）。未命中返回 "未知舰船(shipId)"。</summary>
     public string GetShipDisplayName(long shipId)
     {
@@ -394,4 +571,72 @@ internal static class DictExt
 {
     public static string GetOrEmpty(this Dictionary<string, string> d, string key)
         => d.TryGetValue(key, out var v) ? v : "";
+}
+
+/// <summary>
+/// 一艘船的防空能力（结构化）。字段全部用"0 = 未知/无"表达缺失，
+/// 这样 UI 和计算类不必到处判 null。
+/// </summary>
+public sealed class AntiAirProfile
+{
+    /// <summary>外圈防空射程（公里）。0 表示未知/无。</summary>
+    public double MaxRangeKm { get; set; }
+
+    /// <summary>总秒伤（各炮组 avg_damage 之和）。0 表示数据缺失。</summary>
+    public double TotalDps { get; set; }
+
+    /// <summary>炮组数量。</summary>
+    public int MountCount { get; set; }
+
+    /// <summary>能力值 0-100（官方综合评分，数据缺失时为 0）。</summary>
+    public int PowerScore { get; set; }
+
+    /// <summary>各炮组明细（名称/门数/射程/秒伤）。</summary>
+    public List<AntiAirMount> Mounts { get; set; } = new();
+
+    /// <summary>
+    /// 射程/秒伤是否为**估值**（由官方能力值 PowerScore 反推）。
+    ///
+    /// 【为什么需要这个标记】
+    /// 实测当前数据源（wows_ships_data_latest.json，963 艘）里，
+    /// 902 艘有防空炮组数组，但**所有** distance 都是 -1、avg_damage 都是 null，
+    /// 而 961 艘有 power.weaponry_anti_aircraft 综合评分。
+    /// 也就是说"绝对数值"拿不到、"相对强弱"有。为了仍能给出**排序**建议，
+    /// 这里用评分反推一个量级合理的估值，并打上本标记 —— 让 UI 明确写"相对评级"，
+    /// 而不是把估值伪装成官方数值。
+    /// </summary>
+    public bool IsEstimated { get; set; }
+
+    /// <summary>
+    /// 一句话摘要（给 UI 显示用），如 "7.2km / 188秒伤 / 5组"。
+    /// 数据缺失时如实显示 0，不假装有值，避免把"没数据"误导成"没防空"。
+    /// 估值时改写为"相对评级 N/100"，绝不冒充绝对值。
+    /// </summary>
+    public string ShortLabel => IsEstimated
+        ? $"防空评级 {PowerScore}/100"
+        : $"{MaxRangeKm.ToString("0.#", CultureInfo.InvariantCulture)}km / " +
+          $"{TotalDps.ToString("0", CultureInfo.InvariantCulture)}秒伤 / {MountCount}组";
+
+    /// <summary>给 AI / 气泡用的简短说明（含估值提示）。</summary>
+    public string Describe()
+    {
+        if (IsEstimated)
+            return $"防空评级 {PowerScore}/100（无绝对数值，仅相对强弱）";
+        if (MaxRangeKm <= 0 && TotalDps <= 0)
+            return "防空数据缺失";
+        return ShortLabel + (TotalDps <= 0 ? "（秒伤缺失）" : "");
+    }
+}
+
+/// <summary>单个防空炮组。</summary>
+public sealed class AntiAirMount
+{
+    public string Name { get; set; } = "";
+    public int Guns { get; set; }
+
+    /// <summary>该炮组射程（公里）。0 表示未知/无（源数据里的 -1 已归一为 0）。</summary>
+    public double RangeKm { get; set; }
+
+    /// <summary>该炮组秒伤。0 表示数据缺失。</summary>
+    public double Dps { get; set; }
 }

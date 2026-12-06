@@ -45,8 +45,8 @@ except Exception:
 
 GAMEDATA = os.path.join(HERE, '_gamedata', 'data', 'scripts_entity', 'entity_defs')
 
-# ★ 坐标单位不是米！1 单位 = 15.90 米（7919 样本标定，见 coord_scale.py）。
-# 早期把坐标距离当米用，导致飞行时间低估 16 倍。
+# ★ 坐标单位不是米！1 世界单位 = 10 米（权威定义见 coord_scale.K_METERS）。
+# 这里绝不能写死数字：历史上写过 15.90 和 8.15 两个错误值，导致飞行时间差十几倍。
 from coord_scale import K_METERS, to_meters
 STATS_DIR = os.path.join(HERE, '..', 'stats')
 NEAR_PATH = os.path.join(STATS_DIR, 'aimed_at_me.json')

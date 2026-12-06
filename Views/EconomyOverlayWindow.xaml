@@ -1,0 +1,25 @@
+<Window x:Class="WoWSBattleAssistant.Views.EconomyOverlayWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="收益" Height="118" Width="288"
+        WindowStyle="None" AllowsTransparency="True" Background="Transparent"
+        Topmost="True" ShowInTaskbar="False" ResizeMode="NoResize"
+        ShowActivated="False" Focusable="False">
+    <Border Background="#CC0B1220" CornerRadius="8" BorderThickness="1" BorderBrush="#552F81F7" Padding="10,8">
+        <StackPanel>
+            <TextBlock x:Name="TxtTitle" Text="本局收益估算（未拟合）" FontSize="11" Foreground="#FF8FA3BF"/>
+
+            <!-- 第一行：本局（伤害 / 击沉 / 预估收益）。伤害口径是"我方造成"，不是全场总伤。 -->
+            <TextBlock x:Name="TxtNow" Text="本局：伤害 0 ｜ 击沉 0 ｜ 预估收益 +0 银币"
+                       FontSize="13" FontWeight="SemiBold"
+                       Foreground="#FF4ADE80" Margin="0,3,0,0" TextWrapping="Wrap"/>
+
+            <!-- 第二行：场均。样本 &lt;5 时整行显示"样本不足"，绝不显示会误导的平均值。 -->
+            <TextBlock x:Name="TxtAvg" Text="场均：样本不足（0 局）"
+                       FontSize="11" Foreground="#FFC9D1E0" Margin="0,3,0,0" TextWrapping="Wrap"/>
+
+            <TextBlock x:Name="TxtLast" Text="等待开炮…" FontSize="10.5"
+                       Foreground="#FF7F8DA6" TextWrapping="Wrap" Margin="0,3,0,0"/>
+        </StackPanel>
+    </Border>
+</Window>

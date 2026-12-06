@@ -16,7 +16,9 @@ namespace WoWSBattleAssistant.Services;
 /// 【数据可信度】
 /// 全部来自回放里的服务端权威数据：目标逐 tick 精确坐标 + 航向 + 真实弹速，
 /// 提前量用迭代解 |T0 + V·t − P| = s·t 算出（8 次迭代收敛到 1e-7）。
-/// 距离/坐标已按标定系数换算成米（1 坐标单位 = 8.15 米，见 Tools/coord_scale.py）。
+/// 距离/坐标已按标定系数换算成米（1 世界单位 = 10 米，见 Tools/coord_scale.py
+/// 的 K_METERS）。注意 live_aim.py 输出的 dist/flight/lead 全部是米制，
+/// 这里不要再乘任何系数，否则会二次放大。
 /// 没有任何视觉估算。
 ///
 /// 【与离线版的关系】

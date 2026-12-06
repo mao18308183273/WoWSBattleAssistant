@@ -1,0 +1,55 @@
+<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <!--
+        浅色主题色板。
+        配色偏冷灰、低饱和：背景 #F5F7FA、卡片 #FFFFFF、主文字 #1F2933、
+        次文字 #5B6770、边框 #D8DEE6，避免纯白 + 纯黑的高对比刺眼感。
+        强调色（AccentBrush）不放在主题字典里，始终由用户的 AccentColor 驱动。
+    -->
+
+    <!-- ===================== 语义化色板 ===================== -->
+    <!-- 背景/层级 -->
+    <SolidColorBrush x:Key="AppBackgroundBrush" Color="#FFF5F7FA"/>
+    <SolidColorBrush x:Key="PanelBackgroundBrush" Color="#FFEEF2F7"/>
+    <SolidColorBrush x:Key="CardBackgroundBrush" Color="#FFFFFFFF"/>
+    <SolidColorBrush x:Key="CardAltBackgroundBrush" Color="#FFF7F9FC"/>
+    <SolidColorBrush x:Key="CardHoverBackgroundBrush" Color="#FFF0F4F9"/>
+    <SolidColorBrush x:Key="OverlayBackgroundBrush" Color="#F2F5F7FA"/>
+
+    <!-- 输入控件 -->
+    <SolidColorBrush x:Key="InputBackgroundBrush" Color="#FFFFFFFF"/>
+    <SolidColorBrush x:Key="InputHoverBackgroundBrush" Color="#FFF7F9FC"/>
+    <SolidColorBrush x:Key="InputBorderHoverBrush" Color="#FFB9C4D0"/>
+
+    <!-- 边框/分隔 -->
+    <SolidColorBrush x:Key="BorderBrush" Color="#FFD8DEE6"/>
+    <SolidColorBrush x:Key="BorderBrushSoft" Color="#FFD8DEE6"/>
+    <SolidColorBrush x:Key="BorderSoftBrush" Color="#66D8DEE6"/>
+    <SolidColorBrush x:Key="DividerBrush" Color="#FFE3E8EF"/>
+
+    <!-- 文字 -->
+    <SolidColorBrush x:Key="PrimaryTextBrush" Color="#FF1F2933"/>
+    <SolidColorBrush x:Key="SecondaryTextBrush" Color="#FF5B6770"/>
+    <SolidColorBrush x:Key="MutedTextBrush" Color="#FF7B8794"/>
+    <SolidColorBrush x:Key="SectionTitleBrush" Color="#FF1F2933"/>
+    <SolidColorBrush x:Key="SettingsLabelBrush" Color="#FF3E4A56"/>
+    <SolidColorBrush x:Key="SettingsHintBrush" Color="#FF6B7683"/>
+
+    <!-- 控件细节 -->
+    <SolidColorBrush x:Key="ComboBoxItemHoverBrush" Color="#FFEAF0F6"/>
+    <SolidColorBrush x:Key="ScrollBarThumbBrush" Color="#FFC3CCD7"/>
+    <SolidColorBrush x:Key="ScrollBarThumbHoverBrush" Color="#FFAEB9C6"/>
+    <SolidColorBrush x:Key="SliderThumbHoverBrush" Color="#FF0EA5E9"/>
+
+    <!-- ===================== 旧键别名（保持兼容） ===================== -->
+    <SolidColorBrush x:Key="BgBrush" Color="#FFF5F7FA"/>
+    <SolidColorBrush x:Key="BgSoftBrush" Color="#FFF1F4F8"/>
+    <SolidColorBrush x:Key="CardBrush" Color="#FFFFFFFF"/>
+    <SolidColorBrush x:Key="CardAltBrush" Color="#FFF7F9FC"/>
+    <SolidColorBrush x:Key="CardHoverBrush" Color="#FFF0F4F9"/>
+    <SolidColorBrush x:Key="TextPrimary" Color="#FF1F2933"/>
+    <SolidColorBrush x:Key="TextSecondary" Color="#FF5B6770"/>
+    <SolidColorBrush x:Key="TextMuted" Color="#FF7B8794"/>
+    <SolidColorBrush x:Key="InputBrush" Color="#FFFFFFFF"/>
+    <SolidColorBrush x:Key="InputHoverBrush" Color="#FFF7F9FC"/>
+</ResourceDictionary>

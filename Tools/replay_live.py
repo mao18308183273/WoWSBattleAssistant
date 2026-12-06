@@ -3,10 +3,14 @@
 """
 replay_live.py —— .wowsreplay 的**流式/增量**解析器。
 
-【为什么需要它】
-游戏在对局进行中会往 replays\\temp.wowsreplay 里持续追加数据，打完才改名成正式回放。
-之前的 replay_spawn_scan.py 是"整个文件读完再解密"，只能事后分析。
-本模块改成增量：文件每增长一点就处理一点，于是**对局进行中就能读到战场数据**。
+【⚠️ 重要更正（2026-10-24 实测确认）】
+原文档说"游戏在对局进行中会往 replays\temp.wowsreplay 里持续追加数据"——
+**这是错的**。实测 replays 目录里只有打完才落盘的正式回放，对局中不存在 temp.wowsreplay。
+所以 --watch 模式实际上等不到对局中的数据，只能用于：
+  · 对局结束后立刻分析刚打完的这一局
+  · 复盘历史回放
+流式解析能力本身仍然有用（增量解密/解压可以处理很大的回放而不占内存），
+而且 `.wowsreplay` 文件头里永久保存着本局的 arenaInfo（丢了 tempArenaInfo 也能捞回来）。
 
 【为什么它比 ModsAPI 强得多】
 ModsAPI 被官方裁剪过（battle 只有 5 个方法，Player 对象 9 个字段里没有 position/
@@ -48,6 +52,148 @@ try:
     sys.stderr.reconfigure(encoding='utf-8', errors='replace')
 except Exception:
     pass
+
+
+# ================================================================
+#  包类型与实体属性 id（2026-10-24 用 replay_dump_packets.py 标定）
+#
+#  标定方法：对一局 122112 个包的回放做类型统计 + 载荷解码，
+#  再用「属性值必须等于 0x0a 里同实体的坐标」做交叉验证。
+#  置信度标注：★实测确认 / ☆高可能待复核
+# ================================================================
+
+PACKET_PROPERTY = 0x07        # ★ 实体属性增量：eid(i4) + prop(i4) + size(i4) + payload[size]
+PACKET_TRANSFORM = 0x25       # ★ 15 个 float：四元数(4) + 坐标xyz(3) + ?(1) + ?(4) + 前向量(3)
+PACKET_TICK = 0x1d            # ☆ 4 字节自增值，疑似服务器 tick / 可靠包序号
+
+# --- 属性 id（payload 类型由 size 字段给出，这比猜字段名可靠）---
+PROP_BATTLE_TIMER = 4         # ★ uint8/uint16，取值 0..duration（1200）→ 对局已进行秒数
+PROP_STATE_ENUM = 9           # ☆ uint8，0..10
+PROP_VISIBLE_LIST = 20        # ★ **我方视野内的实体 id 列表**（payload = 1字节计数 + N×int32）
+                              #   证据：① 100% 满足 1+4*count 结构；② 元素全是已知舰船 eid；
+                              #   ③ 只有 relation=0（自己）会发出；④ 时间点与 0x2c MinimapVision
+                              #   100% 重合（601/601）。→ 这就是"当前能看到谁"的权威判定。
+PROP_QUANTIZED = 21           # ☆ uint16，74..65535；按 *360/65536 换算得到 0~360° → 疑似炮塔/目标方位
+PROP_SPEED_RAW = 25           # ☆ uint16，0..203。与坐标差分航速强相关（r=0.84~0.92），
+                              #   但**每艘船比例不同（3.9~5.7）** → 更像螺旋桨转速/引擎原始值，
+                              #   不是直接航速。要换算成节需要每舰标定系数（可从 maxServerSpeedRaw 推）。
+                              #   注意：航速直接用 0x0a 坐标差分即可，不需要这个字段。
+PROP_HEALTH = 28              # ★ float32，单调衰减且死亡时归 0 → **当前血量**（17/17 艘全部命中）
+PROP_DAMAGE_TAKEN = 29        # ★ float32，单调递增 → 累计承受伤害（含鱼雷/进水等）
+PROP_DAMAGE_DEALT = 30        # ★ float32，单调递增 → 累计造成伤害
+PROP_MAX_HEALTH = 33          # ⚠ 曾怀疑是血量上限，但实测只对 1 艘舰出现 62 次 → **不是**上限，
+                              #   更像维修小组/回复池相关。保留常量仅为后续复核，不要当上限用。
+PROP_FLAG = 40                # ☆ float32，只取 0.0 / 0.5 → 疑似比例或布尔
+PROP_SKILLS_BLOB = 42         # ☆ 8 字节，疑似 triggeredSkillsData 片段
+
+# 已验证的 float 属性（可直接当数值用）
+FLOAT_PROPS = (PROP_HEALTH, PROP_DAMAGE_TAKEN, PROP_DAMAGE_DEALT, PROP_FLAG)
+
+# 注意：**血量上限不在属性流里**。要算「血量百分比」请用
+#   ① 模组 players.json 的 maxHealth（权威），或
+#   ② 舰船知识库按 shipGlobalId 查 maxHealth。
+# 属性流只负责"当前血量"，这已经是从前拿不到的关键数据。
+
+
+def parse_properties(st):
+    """从包流里抽取实体属性增量，返回 {eid: {...}}。
+
+    只取我们**已验证**的 float 属性（血量/伤害累计），其余类型不猜，避免污染下游。
+
+    返回结构：
+        {
+          eid: {
+            'health':      [(t, 当前血量), ...],   # 时间序列，可用于画血量曲线/复盘
+            'damageTaken': float,                  # 最后一个累计值
+            'damageDealt': float,
+            'maxHealth':   float,                  # 可能为 None（未观测到）
+            'timer':       float,                  # 最后一次观测到的对局秒数
+          }, ...
+        }
+    """
+    out = {}
+    for ptype, pt, body in st.packets:
+        if ptype != PACKET_PROPERTY or len(body) < 12:
+            continue
+        try:
+            eid, prop, size = struct.unpack_from('<iii', body, 0)
+        except struct.error:
+            continue
+        if size < 0 or 12 + size > len(body):
+            continue
+        payload = body[12:12 + size]
+        rec = out.setdefault(eid, {'health': [], 'damageTaken': 0.0,
+                                   'damageDealt': 0.0, 'maxHealth': None,
+                                   'timer': 0.0, 'visible': []})
+
+        if prop == PROP_HEALTH and size == 4:
+            rec['health'].append((round(pt, 2), round(struct.unpack('<f', payload)[0], 1)))
+        elif prop == PROP_DAMAGE_TAKEN and size == 4:
+            rec['damageTaken'] = round(struct.unpack('<f', payload)[0], 1)
+        elif prop == PROP_DAMAGE_DEALT and size == 4:
+            rec['damageDealt'] = round(struct.unpack('<f', payload)[0], 1)
+        elif prop == PROP_MAX_HEALTH and size == 4:
+            rec['maxHealth'] = round(struct.unpack('<f', payload)[0], 1)
+        elif prop == PROP_BATTLE_TIMER and size in (1, 2):
+            rec['timer'] = float(payload[0] if size == 1 else struct.unpack('<H', payload)[0])
+        elif prop == PROP_VISIBLE_LIST and size >= 5:
+            # 视野列表：1 字节计数 + N 个 int32 实体 id。
+            # 只解析"长度自洽"的包，避免把别的子结构误当列表。
+            cnt = payload[0]
+            if 1 + 4 * cnt == size:
+                try:
+                    ids = struct.unpack_from('<%di' % cnt, payload, 1)
+                    rec['visible'].append((round(pt, 2), frozenset(ids)))
+                except struct.error:
+                    pass
+    return out
+
+
+def visible_at(rec, t, window=1.5):
+    """取某时刻的视野快照实体 id 集合。
+
+    取"该时刻之前最近一次快照"；若该时刻早于所有快照，用最早一次。
+    **刻意不做过期清零**：视野列表是低频快照，如果用"超过 N 秒视为空"
+    的判据，对局末尾（不再有新快照）会把所有敌舰标成不可见，属于误导。
+    宁可给"稍旧但仍成立"的快照。
+    """
+    if not rec or not rec.get('visible'):
+        return None
+    best = None
+    for vt, ids in rec['visible']:
+        if vt <= t:
+            best = ids
+        else:
+            break
+    if best is not None:
+        return best
+    return rec['visible'][0][1]       # t 早于所有快照 → 用最早一次
+
+
+def visible_entities_at(props, t, window=1.5):
+    """汇总所有 '视野快照'，返回时刻 t 可见的实体 id 集合。
+
+    视野列表只有自己（relation=0）会发，所以通常只有一个 eid 有数据。
+    """
+    out = set()
+    for rec in props.values():
+        ids = visible_at(rec, t)
+        if ids:
+            out |= set(ids)
+    return out
+
+
+def health_at(rec, t):
+    """取某实体在时刻 t 的血量（取该时刻之前最近一次观测值）。"""
+    if not rec or not rec.get('health'):
+        return None
+    best = None
+    for ht, hv in rec['health']:
+        if ht <= t:
+            best = hv
+        else:
+            break
+    return best if best is not None else rec['health'][0][1]
 
 
 # ---------------------------------------------------------------- 流式解密
@@ -305,6 +451,24 @@ def build_links(st, limit_packets=6000):
                         nm = d.get('name')
                         if nm and not cur.get('rawName'):
                             cur['rawName'] = nm
+                        # ---- 舰船实际配置（这是"敌方到底装了什么"的权威来源）----
+                        # `shipComponents` 是 {部件类型: 具体部件名} 的字典，例如
+                        #   artillery='AB_Artillery'  atba='AB_ATBA'  airDefense='A_AirDefense'
+                        #   hull='A_Hull'  engine='AB_Engine'  abilities='AbilitiesDefault'
+                        #   diveBomber / torpedoBomber / skipBomber / fighter / scout（航母）
+                        # 这些名字直接决定实际参数（主炮型号、防空炮组、消耗品配置），
+                        # 比查静态数据库靠谱 —— 数据库不知道玩家装了什么配件。
+                        comp = d.get('shipComponents')
+                        if isinstance(comp, dict) and comp:
+                            cur['shipComponents'] = {
+                                _decode_bytes(k): _decode_bytes(v) for k, v in comp.items()
+                            }
+                        if d.get('shipParamsId') is not None:
+                            cur['shipParamsId'] = d['shipParamsId']
+                        if d.get('crewParams') is not None:
+                            cur['crewParams'] = d['crewParams']
+                        if d.get('skinId') is not None:
+                            cur['skinId'] = d['skinId']
         except Exception:
             continue
 
@@ -314,6 +478,19 @@ def build_links(st, limit_packets=6000):
         if av is not None:
             by_avatar[av] = info
     return by_avatar, by_entity
+
+
+def _decode_bytes(v):
+    """pickle 里的键值常见是 bytes，统一转成 str 方便下游（JSON/中文日志）。"""
+    if isinstance(v, bytes):
+        try:
+            return v.decode('utf-8')
+        except Exception:
+            try:
+                return v.decode('latin-1')
+            except Exception:
+                return repr(v)
+    return v
 
 
 def arena_info(st):
@@ -398,6 +575,11 @@ def snapshot(st, links=None):
 
     ships = []
     off = infer_pos_offset([s['eid'] for s in bs['ships']], by_avatar)
+
+    # 血量等属性：按 eid 直接对齐（属性包的 eid 与位置包同一 id 空间，实测一致）。
+    # 这一步让「敌方当前血量」第一次真正可用 —— 以前只有 mod 给的 maxHealth。
+    props = parse_properties(st)
+
     for s in bs['ships']:
         item = dict(s)
         info = by_avatar.get(s['eid'] - off)
@@ -413,23 +595,100 @@ def snapshot(st, links=None):
             # 所以没能匹配上的位置必然属于敌方（relation 2）。坐标照样有效。
             item['relation'] = 2
             item['name'] = None
+
+        # --- 舰船实际配置（主炮/副炮/防空/消耗品/舰载机…）---
+        # 来源：EntityMethod 里的 shipComponents。这是"敌方到底装了什么"的权威答案，
+        # 比静态数据库可靠（数据库不知道玩家装了什么配件、什么舰长技能）。
+        if info:
+            if info.get('shipComponents'):
+                item['shipComponents'] = info['shipComponents']
+                # 顺手提炼几个 AI 最关心的部件，免得 AI 自己去猜键名
+                comp = info['shipComponents']
+                item['config'] = {
+                    '主炮': comp.get('artillery'),
+                    '副炮': comp.get('atba'),
+                    '防空': comp.get('airDefense'),
+                    '鱼雷': comp.get('torpedoes'),
+                    '船体': comp.get('hull'),
+                    '引擎': comp.get('engine'),
+                    '消耗品': comp.get('abilities'),
+                    '雷达': comp.get('radars'),
+                    '舰载机': comp.get('flightControl') or comp.get('diveBomber'),
+                }
+                item['config'] = {k: v for k, v in item['config'].items() if v}
+            if info.get('shipParamsId') is not None:
+                item['shipParamsId'] = info['shipParamsId']
+            if info.get('crewParams') is not None:
+                item['crewParams'] = info['crewParams']
+
+        # --- 血量 / 伤害累计 ---
+        rec = props.get(s['eid']) or props.get(s['eid'] - off)
+        if rec:
+            hp = health_at(rec, s.get('last_t', bs.get('clock', 0)))
+            if hp is not None:
+                item['health'] = hp
+                if rec.get('maxHealth'):
+                    item['maxHealth'] = rec['maxHealth']
+                    # 血量比：AI 判断"谁快死了"最直接的指标
+                    if rec['maxHealth'] > 0:
+                        item['healthPercent'] = round(min(1.0, hp / rec['maxHealth']), 3)
+            if rec.get('damageTaken'):
+                item['damageTaken'] = rec['damageTaken']
+            if rec.get('damageDealt'):
+                item['damageDealt'] = rec['damageDealt']
+
         ships.append(item)
+
+    # 视野快照：prop=20 只有自己会发，内容是"当前能看到的实体 id"。
+    # 用它给敌方打 visible 标记 —— 这是"谁被点亮"的权威判定，
+    # 比从小地图截图猜、或硬解 0x2c 位域都可靠。
+    # 按每艘舰**自己的最后位置时间**判定（用全局 clock 的话，末尾阵亡的舰会误判）。
+    vis_rec = next((r for r in props.values() if r.get('visible')), None)
+    if vis_rec:
+        for item in ships:
+            if item.get('relation') != 2:
+                continue
+            t = item.get('last_t', bs.get('clock', 0))
+            ids = visible_at(vis_rec, t)
+            if ids is not None:
+                item['visible'] = item['eid'] in ids
+
+    # 已沉的舰一律不算"点亮"：视野快照是低频的，船沉了之后
+    # 快照里可能还残留着它，会得到"血量 0 但 visible=True"的矛盾结果。
+    for item in ships:
+        if item.get('health') is not None and item['health'] <= 0.01:
+            if item.get('visible') is True:
+                item['visible'] = False
+            item['sunk'] = True
 
     bs['ships'] = ships
     bs['identified'] = sum(1 for s in ships if s.get('name'))
     bs['roster_size'] = len(by_entity)
+    bs['healthKnown'] = sum(1 for s in ships if s.get('health') is not None)
+    bs['visibleKnown'] = sum(1 for s in ships if s.get('visible') is True)
 
-    # 双方阵容（来自 header.vehicles，权威）：让 AI 知道对面都是些什么船
+    # 双方阵容（来自 header.vehicles，权威）：让 AI 知道对面都是些什么船。
+    # 带上实际配置（主炮/防空/副炮/消耗品/舰载机），AI 就能判断"对面这艘是不是防空特化"。
     lineup = {'ally': [], 'enemy': []}
     for info in by_entity.values():
         r = info.get('relation')
         key = 'ally' if r in (0, 1) else 'enemy'
-        lineup[key].append({
+        entry = {
             'name': info.get('rawName'),
             'shipGlobalId': info.get('shipGlobalId'),
             'relation': r,
-        })
+        }
+        comp = info.get('shipComponents')
+        if comp:
+            entry['config'] = {k: comp.get(k) for k in
+                               ('artillery', 'atba', 'airDefense', 'torpedoes',
+                                'hull', 'engine', 'abilities', 'radars', 'flightControl')
+                               if comp.get(k)}
+        if info.get('shipParamsId') is not None:
+            entry['shipParamsId'] = info['shipParamsId']
+        lineup[key].append(entry)
     bs['lineup'] = lineup
+    bs['configKnown'] = sum(1 for s in ships if s.get('config'))
     bs.update(arena_info(st))
     return bs
 

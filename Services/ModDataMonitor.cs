@@ -68,6 +68,14 @@ public sealed class ModDataMonitor
     private readonly Dictionary<string, long> _ribbonTotals = new();
     private string? _aggBattleTs;
 
+    // —— 我方部件被毁（来自 shell 事件的 flags，而不是缎带表）——
+    // 旧模组缎带表只有 4:部件损毁，没有"主炮被毁/鱼雷管被毁"；
+    // 真实信息在 onReceiveShellInfo 的 booleans 位掩码：
+    //   128=主炮被毁 256=鱼雷管被毁 512=副炮被毁
+    // 只统计 victim == 我方 arenaShipId 的事件。
+    private long _mainGunDestroyedByMe;
+    private long _torpedoTubesDestroyedByMe;
+
     /// <summary>
     /// 当前对局的剧本代号（行动/剧情模式的 scenario，如
     /// PCVO004_OP_01_04_s02_Naval_Defense_HIGH_LVL）。由外部从 tempArenaInfo.json 填入——
@@ -92,6 +100,21 @@ public sealed class ModDataMonitor
     public bool InBattle
     {
         get { lock (_lock) return _state is JsonObject st && st["active"]?.GetValue<bool>() == true; }
+    }
+
+    /// <summary>
+    /// 本局我方"主炮被毁"累计次数（来自 shell 事件 flags 128，victim = 我方）。
+    /// 旧实现读缎带 "主炮被毁"，但缎带表里根本没有这一项 → 恒 0。
+    /// </summary>
+    public long MainGunDestroyedCount
+    {
+        get { lock (_lock) return _mainGunDestroyedByMe; }
+    }
+
+    /// <summary>本局我方"鱼雷管被毁"累计次数（来自 shell 事件 flags 256，victim = 我方）。</summary>
+    public long TorpedoTubesDestroyedCount
+    {
+        get { lock (_lock) return _torpedoTubesDestroyedByMe; }
     }
 
     /// <summary>当前对局开始时间戳（battle.json 的 ts，仅 event=battle_start；无数据返回 null）。
@@ -198,6 +221,8 @@ public sealed class ModDataMonitor
                     _ribbonTotals.Clear();
                     _dmgDealtTotal = 0;
                     _dmgTakenTotal = 0;
+                    _mainGunDestroyedByMe = 0;
+                    _torpedoTubesDestroyedByMe = 0;
                     _eventsReadOffset = 0;
                     _myArenaShipId = 0;
                 }
@@ -311,10 +336,13 @@ public sealed class ModDataMonitor
                     AppendNumber(sb, _state, "shots", "开火");
                     AppendNumber(sb, _state, "hits", "命中");
                     AppendNumber(sb, _state, "spotted", "点亮");
-                    AppendNumber(sb, _state, "my_health", "我的血量");
+                    // 措辞必须严谨：模组只能拿到 maxHealth 和 isAlive，
+                    // 拿不到任何人的"当前血量"。以前这里写"我的血量"，
+                    // AI 会把它当成真实剩余血量，判断直接错。
+                    AppendNumber(sb, _state, "my_health", "我的血量上限（非当前血量）");
                     AppendNumber(sb, _state, "my_max_health", "我的最大血量");
-                    AppendNumber(sb, _state, "teamHP", "我方总血量");
-                    AppendNumber(sb, _state, "enemyHP", "敌方总血量");
+                    AppendNumber(sb, _state, "teamHP", "我方存活舰血上限合计（非剩余血量）");
+                    AppendNumber(sb, _state, "enemyHP", "敌方存活舰血上限合计（非剩余血量）");
                 }
 
                 // 战后逐敌交互明细（mod v2：stats_full.json，interactions 按类别分组）
@@ -541,7 +569,9 @@ public sealed class ModDataMonitor
         // 知识库未命中会返回 "未知舰船(123)"，这种情况退回内部名
         //（行动模式的剧本舰如 PASX005_St_Clair 不在公开舰船库里，必然走到这里）
         if (string.IsNullOrEmpty(nm) || nm.StartsWith("未知舰船", StringComparison.Ordinal))
-            nm = PrettifyInternal(p.ShipInternal);
+            // 这条路径有全局 id，能用上最可靠的一档（id 精确匹配）
+                            nm = ShipNameResolver.Resolve(p.ShipInternal,
+                                p.ShipGlobalId > 0 ? p.ShipGlobalId : null, null);
         if (string.IsNullOrEmpty(nm)) nm = "未知";
         return p.Tier > 0 ? $"T{p.Tier} {nm}" : nm;
     }
@@ -689,19 +719,81 @@ public sealed class ModDataMonitor
             if (!File.Exists(path)) return false;
             var fi = new FileInfo(path);
             if (fi.LastWriteTimeUtc <= lastWrite) return false;
-            lastWrite = fi.LastWriteTimeUtc;
+
+            // **先把时间戳存局部变量，读成功后才提交**。
+            // 旧代码在读文件之前就 `lastWrite = fi.LastWriteTimeUtc`，
+            // 一旦这次读到半写文件/被占用而失败，这个版本就永远不再被读——
+            // battle_end.json 只写一次，那一次失败会导致"对局已结束"整局都不出现。
+            var stamp = fi.LastWriteTimeUtc;
 
             using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             using var sr = new StreamReader(fs);
             var text = sr.ReadToEnd();
+
+            lastWrite = stamp;   // 读成功才提交
             if (string.IsNullOrWhiteSpace(text)) return true; // 被清空：通知调用方清除缓存
             obj = JsonNode.Parse(text) as JsonObject;
             return true;
         }
-        catch
+        catch (Exception ex)
         {
+            // 以前这里是裸 catch 且不写日志，排障时完全看不出"这个文件一直没读到"
+            AppLog.Warn($"读取模组文件失败 {Path.GetFileName(path)}: {ex.Message}");
             return false;
         }
+    }
+
+    /// <summary>
+    /// 解析 shell 事件的 flags 位掩码。兼容两种写法：
+    ///   · 官方/旧模组：["主炮被毁","鱼雷管被毁"]（字符串数组）
+    ///   · 数值：128 / 384 / [128,256]
+    /// 忽略未知字符串，任何异常返回 0。
+    /// </summary>
+    private static long ParseShellFlagMask(JsonNode? node)
+    {
+        long mask = 0;
+        if (node == null) return 0;
+        try
+        {
+            if (node is JsonArray arr)
+            {
+                foreach (var n in arr)
+                {
+                    if (n == null) continue;
+                    try
+                    {
+                        if (n.GetValueKind() == System.Text.Json.JsonValueKind.String)
+                        {
+                            switch (n.GetValue<string>())
+                            {
+                                case "主炮被毁": mask |= 128; break;
+                                case "鱼雷管被毁": mask |= 256; break;
+                                case "副炮被毁": mask |= 512; break;
+                                case "被毁": mask |= 8; break;
+                            }
+                        }
+                        else
+                        {
+                            mask |= n.GetValue<long>();
+                        }
+                    }
+                    catch { /* 单个元素坏了不影响其他位 */ }
+                }
+            }
+            else
+            {
+                mask = node.GetValue<long>();
+            }
+        }
+        catch { /* flags 不是可解析的位掩码：当 0 处理 */ }
+        return mask;
+    }
+
+    /// <summary>累计一条缎带（调用方已持有 _lock）。</summary>
+    private void BumpRibbon(string name, long count)
+    {
+        _ribbonTotals.TryGetValue(name, out var prev);
+        _ribbonTotals[name] = prev + count;
     }
 
     /// <summary>
@@ -737,6 +829,28 @@ public sealed class ModDataMonitor
                             var own = _players.FirstOrDefault(p => p.IsOwn);
                             if (own != null) _myArenaShipId = own.ArenaShipId;
                         }
+
+                        // ---- 我方部件被毁（2026-11-07 修复）----
+                        // 只看 victim == 我方 arenaShipId。flags 是位掩码
+                        // （128=主炮被毁 256=鱼雷管被毁 512=副炮被毁），
+                        // 旧模组已经把它作为字符串数组写进 events.jsonl；
+                        // 这里同时兼容 "flags":[128,256] 这种数值写法。
+                        // **必须在 d<=0 过滤之前处理**：部件被毁事件的 damage 经常是 0。
+                        if (_myArenaShipId != 0 && v == _myArenaShipId)
+                        {
+                            var flags = ParseShellFlagMask(o["flags"]);
+                            if ((flags & 128) != 0)
+                            {
+                                _mainGunDestroyedByMe++;
+                                BumpRibbon("主炮被毁", 1);
+                            }
+                            if ((flags & 256) != 0)
+                            {
+                                _torpedoTubesDestroyedByMe++;
+                                BumpRibbon("鱼雷管被毁", 1);
+                            }
+                        }
+
                         if (_myArenaShipId == 0 || d <= 0) continue;
                         if (s == _myArenaShipId && v != _myArenaShipId)
                         {
@@ -759,8 +873,7 @@ public sealed class ModDataMonitor
                             long cnt = 1;
                             try { cnt = o["count"]?.GetValue<long>() ?? 1; } catch { }
                             if (cnt < 1) cnt = 1;
-                            _ribbonTotals.TryGetValue(nm!, out var prev);
-                            _ribbonTotals[nm!] = prev + cnt;
+                            BumpRibbon(nm!, cnt);
                         }
                     }
                 }
@@ -810,11 +923,86 @@ public sealed class ModDataMonitor
             }
             if (_ribbonTotals.Count > 0)
             {
-                var top = _ribbonTotals.OrderByDescending(kv => kv.Value).Take(12);
+                // 同样不截断：低频的"主炮被毁/鱼雷管被毁"不能被 Take(12) 挤掉
+                var top = _ribbonTotals.OrderByDescending(kv => kv.Value);
                 sb.AppendLine("  缎带累计：" + string.Join("、",
                     top.Select(kv => $"{kv.Key} x{kv.Value}")));
             }
             return sb.ToString();
+        }
+    }
+
+    // ================================================================ 结构化伤害数据
+
+    /// <summary>一条"我对某舰 / 某舰对我"的伤害记录。</summary>
+    public sealed record DamageEntry(long ArenaShipId, string Label, long Damage);
+
+    /// <summary>
+    /// 本局伤害与缎带的**结构化**快照。
+    ///
+    /// 【为什么要这个】
+    /// 原先调用方（战斗事件引擎）只能拿 `GetDamageAttributionText()` 的**中文文本**再去正则匹配
+    /// 数字和舰名 —— 一旦措辞调整（加个冒号、换个分隔符）就静默失效，而且中文数字/全角标点
+    /// 都会让正则匹配不上。结构化接口把这些耦合彻底切断。
+    /// </summary>
+    public sealed record DamageStats(
+        long TotalDealt,
+        long TotalTaken,
+        IReadOnlyList<DamageEntry> DealtByTarget,
+        IReadOnlyList<DamageEntry> TakenFromSource,
+        IReadOnlyDictionary<string, long> Ribbons)
+    {
+        public static readonly DamageStats Empty = new(
+            0, 0, Array.Empty<DamageEntry>(), Array.Empty<DamageEntry>(),
+            new Dictionary<string, long>());
+
+        /// <summary>取某个缎带的累计次数（如"主炮被毁"）。没有则 0。</summary>
+        public long Ribbon(string name) => Ribbons.TryGetValue(name, out var v) ? v : 0;
+
+        /// <summary>
+        /// 我方主炮被毁累计次数。由 shell flags 128 注入成同名"缎带"，
+        /// 因此旧调用 <see cref="Ribbon"/>("主炮被毁") 也能直接读到。
+        /// </summary>
+        public long MainGunDestroyedCount => Ribbon("主炮被毁");
+
+        /// <summary>我方鱼雷管被毁累计次数（shell flags 256）。</summary>
+        public long TorpedoTubesDestroyedCount => Ribbon("鱼雷管被毁");
+
+        public bool HasAny => TotalDealt > 0 || TotalTaken > 0 || Ribbons.Count > 0;
+    }
+
+    /// <summary>
+    /// 取本局伤害/缎带的结构化快照（逐舰伤害列表最多 maxPerList 条；
+    /// 缎带**全量**返回，避免低频的"主炮被毁/鱼雷管被毁"被截断）。
+    /// 线程安全；无数据时返回 <see cref="DamageStats.Empty"/>。
+    /// </summary>
+    public DamageStats GetDamageStats(int maxPerList = 12)
+    {
+        lock (_lock)
+        {
+            if (_dmgDealtTotal <= 0 && _dmgTakenTotal <= 0 && _ribbonTotals.Count == 0)
+                return DamageStats.Empty;
+
+            var dealt = _dmgDealtByTarget
+                .OrderByDescending(kv => kv.Value)
+                .Take(maxPerList)
+                .Select(kv => new DamageEntry(kv.Key, LabelByArena(kv.Key), kv.Value))
+                .ToList();
+
+            var taken = _dmgTakenFromSource
+                .OrderByDescending(kv => kv.Value)
+                .Take(maxPerList)
+                .Select(kv => new DamageEntry(kv.Key, LabelByArena(kv.Key), kv.Value))
+                .ToList();
+
+            // 缎带**不截断**：旧代码 Take(maxPerList) 会把低频但关键的
+            // "主炮被毁/鱼雷管被毁"截掉，导致 BattleEventEngine 永远读不到。
+            // 缎带总量本身有上限（RibbonsType 0..59 + 两个注入项），全量返回无压力。
+            var ribbons = _ribbonTotals
+                .OrderByDescending(kv => kv.Value)
+                .ToDictionary(kv => kv.Key, kv => kv.Value);
+
+            return new DamageStats(_dmgDealtTotal, _dmgTakenTotal, dealt, taken, ribbons);
         }
     }
 }

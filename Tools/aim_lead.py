@@ -65,6 +65,47 @@ DIFF_WINDOW = 0.6       # 秒，窗口长度
 DIFF_MIN_MOVE = 2.0     # 米，窗口内总位移下限（低于则视为静止）
 
 
+def turn_rate(lst, t, k=0.514444):
+    """估算目标的转向角速度（度/秒）。
+
+    现在 solve_lead 假设匀速直线，但目标在转舵时提前量会明显偏。
+    取三段等时间窗的速度做差分：v2 - v1 得到加速度方向，
+    夹角 / 时间间隔 = 角速度。
+
+    返回 (角速度 deg/s, 是否在转向 bool)
+    """
+    if len(lst) < 6:
+        return 0.0, False
+    ts = [p[0] for p in lst]
+    i = bisect.bisect_right(ts, t) - 1
+    if i < 4:
+        return 0.0, False
+
+    def seg(end_idx, win):
+        j = end_idx
+        while j > 0 and lst[end_idx][0] - lst[j - 1][0] < win:
+            j -= 1
+        a, b = lst[j], lst[end_idx]
+        dt = b[0] - a[0]
+        if dt < 0.2:
+            return None
+        return ((b[1] - a[1]) / dt, (b[2] - a[2]) / dt, dt)
+
+    v_now = seg(i, 0.5)
+    v_prev = seg(max(0, i - 3), 0.5)
+    if not v_now or not v_prev:
+        return 0.0, False
+    m1 = math.hypot(*v_now[:2])
+    m2 = math.hypot(*v_prev[:2])
+    if m1 < 1e-6 or m2 < 1e-6:
+        return 0.0, False
+    a1 = math.atan2(v_now[0], v_now[1])
+    a2 = math.atan2(v_prev[0], v_prev[1])
+    d = math.degrees(math.atan2(math.sin(a1 - a2), math.cos(a1 - a2)))
+    dt_avg = (v_now[2] + v_prev[2]) * 0.5
+    return d / dt_avg, abs(d) > 2.0
+
+
 def solve_lead(my_pos, tgt_pos, tgt_vel, shell_speed, iters=8):
     """解命中所需的飞行时间与提前量。
 
@@ -102,8 +143,13 @@ def analyse(path, at_time=None):
     for e in r.events:
         if type(e).__name__ == 'ShotCreatedEvent' and getattr(e, 'owner_id', 0) == me_id:
             spd[e.params_id].append(e.speed)
+    # shells 排序：先按**弹速降序**，这样 shells[0] 真的是最快的弹种。
+    # （原实现按发数排序，却把 shells[0] 标成"最快的"，导致文案与数据不一致：
+    #  实测某局取到 761 m/s，而该局实际还有 792 / 804 m/s 的弹种。）
     shells = sorted(((k, statistics.median(v), len(v)) for k, v in spd.items()),
-                    key=lambda x: -x[2])
+                    key=lambda x: -x[1])
+    # 打得最多的弹种 —— 默认用它更贴近玩家实际选择
+    most_shot = max(shells, key=lambda x: x[2]) if shells else None
     default_speed = shells[0][1] if shells else 900.0
 
     # ---------- 轨迹（米） ----------
@@ -160,7 +206,9 @@ def analyse(path, at_time=None):
     if mp:
         for eid, lst in tgt_track.items():
             meta = info.get(eid)
-            if not meta or meta['relation'] == 0:
+            # ★ 只列敌方（relation==2）。原实现只排除 relation==0（自己），
+            #   结果 PVE 局里输出的全是队友 —— 那不是"目标"。
+            if not meta or meta['relation'] != 2:
                 continue
             v, at, moved = vel_at(lst, T)
             if v is None or at is None:
@@ -170,6 +218,10 @@ def analyse(path, at_time=None):
                 continue
             t, aim, lead = solve_lead((mp[1], mp[2]), (at[1], at[2]), v, default_speed)
             dist = math.hypot(at[1] - mp[1], at[2] - mp[2])
+            # 近距离提示：300 米内提前量只有几米，对准星基本不动
+            near = dist < 300
+            # ★ 转向检测：目标在转舵时匀速假设失效，提前量会明显偏
+            omega, turning = turn_rate(lst, T)
             # 与"直接瞄当前位置"的偏差 = 提前量大小
             lead_len = math.hypot(*lead)
             # 所需转过的角度
@@ -177,7 +229,8 @@ def analyse(path, at_time=None):
             brg_aim = math.degrees(math.atan2(aim[0] - mp[1], aim[1] - mp[2])) % 360
             results.append({
                 'name': meta['name'], 'isBot': meta['isBot'],
-                'relation': meta['relation'],
+                'relation': meta['relation'], 'near': near,
+                'omega': omega, 'turning': turning,
                 'pos': (round(at[1]), round(at[2])),
                 'vel': (round(v[0], 2), round(v[1], 2)),
                 'speed_ms': round(spd_ms, 2),
@@ -197,6 +250,7 @@ def analyse(path, at_time=None):
         'duration': round(r.duration, 1), 'at': round(T, 1),
         'myPos': (round(mp[1]), round(mp[2])) if mp else None,
         'shells': shells, 'default_speed': default_speed,
+        'most_shot': most_shot,
         'results': results,
     }
 
@@ -211,7 +265,10 @@ def to_text(res):
         L.append('我方弹速（按弹种，实测本局）：')
         for pid, sp, n in res['shells'][:4]:
             L.append('   params_id=%-12d 弹速 %.0f m/s  （%d 发）' % (pid, sp, n))
-        L.append('   下面用最快的 %.0f m/s 计算' % res['default_speed'])
+        if res.get('most_shot'):
+            L.append('   下面用最快的 %.0f m/s 计算（你本局打得最多的是 %.0f m/s，'
+                     '共 %d 发）' % (res['default_speed'],
+                                     res['most_shot'][1], res['most_shot'][2]))
     L.append('')
     if not res['results']:
         L.append('该时刻没有可解算的运动目标（可能都在静止或位置数据不足）。')
@@ -224,9 +281,15 @@ def to_text(res):
         tag = '[AI]' if x['isBot'] else ''
         if x['relation'] == 1:
             tag = '[队友]'
-        L.append('  %-16s%5d m %5.1f kn %7.2f s %7d m  %6.1f°→%6.1f°  横移 %+.0f 米' % (
+        # 转向提示：提前量是按"当前航向"算的，目标在转舵时它会迅速失效
+        if x.get('turning'):
+            turn = '%+.1f°/s' % x['omega']
+        else:
+            turn = '直航'
+        near_mark = '  ※近' if x.get('near') else ''
+        L.append('  %-16s%5d m %5.1f kn %7.2f s %7d m  %-8s %6.1f°→%6.1f°%s' % (
             (x['name'][:15] + tag), x['dist'], x['speed_knot'], x['flight'],
-            x['lead'], x['brg_now'], x['brg_aim'], x['swing']))
+            x['lead'], turn, x['brg_now'], x['brg_aim'], near_mark))
     L.append('')
     L.append('读法：飞行时间 = 距离 ÷ 弹速；提前量 = 目标在这段时间内会移动的距离。')
     L.append('      把准星从"当前位置方位"转到"应瞄方位"，就是完整的提前量打点。')

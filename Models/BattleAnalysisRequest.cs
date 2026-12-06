@@ -5,8 +5,8 @@ namespace WoWSBattleAssistant.Models;
 /// <summary>一次战局分析的输入</summary>
 public sealed class BattleAnalysisRequest
 {
-    /// <summary>小地图截图</summary>
-    public BitmapSource MinimapImage { get; set; } = null!;
+    /// <summary>小地图截图（可选：抓不到图时为 null，走纯文本分析）</summary>
+    public BitmapSource? MinimapImage { get; set; }
 
     /// <summary>开局阵容面板截图（可选，用于 AI 验证。自动检测模式下可能为 null）</summary>
     public BitmapSource? LineupImage { get; set; }
@@ -42,6 +42,13 @@ public sealed class BattleAnalysisRequest
 
     /// <summary>本局模式（如 行动/随机/排位/剧情 等；来自 tempArenaInfo.json matchGroup，可能为空）。</summary>
     public string BattleMode { get; set; } = string.Empty;
+
+    /// <summary>
+    /// 本局元数据上下文（地图/天气/时长上限/每队人数/事件代号/客户端版本）。
+    /// 来自 tempArenaInfo.json，由 GameFileMonitor.BuildContextText() 生成。
+    /// 以前这些字段一直存在但没人读，导致 AI 只能靠小地图截图猜地图和天气。
+    /// </summary>
+    public string BattleContextText { get; set; } = string.Empty;
 
     /// <summary>流式输出回调。AI 每生成一段文本就调用一次，用于实时更新 UI。</summary>
     public Action<string>? OnStreamChunk { get; set; }

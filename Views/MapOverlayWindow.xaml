@@ -1,0 +1,28 @@
+<Window x:Class="WoWSBattleAssistant.Views.MapOverlayWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="MapOverlay"
+        Width="100" Height="100"
+        WindowStyle="None"
+        AllowsTransparency="True"
+        Background="Transparent"
+        Topmost="True"
+        ShowInTaskbar="False"
+        ShowActivated="False"
+        Focusable="False"
+        ResizeMode="NoResize"
+        WindowStartupLocation="Manual"
+        IsHitTestVisible="False">
+
+    <!--
+        只作为绘制层存在：所有图形都由 code-behind 按"屏幕物理坐标 → 本地 DIP"换算后添加。
+        Background 必须显式 Transparent（不能 Transparent 之外的颜色），否则 AllowsTransparency
+        会把整块区域涂成不透明，把游戏画面盖住。
+        再关掉 IsHitTestVisible：即使 WS_EX_TRANSPARENT 因某些远程桌面/兼容模式失效，
+        鼠标也不会被这张画布吃掉。
+    -->
+    <Canvas x:Name="DrawCanvas"
+            Background="Transparent"
+            IsHitTestVisible="False"
+            ClipToBounds="True" />
+</Window>

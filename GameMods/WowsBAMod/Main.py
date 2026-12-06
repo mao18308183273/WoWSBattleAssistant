@@ -407,7 +407,23 @@ _BATTLE_NAMES = ('getPlayersInfo', 'getSelfPlayerInfo', 'getPlayerShipInfo', 'ge
                  'getBattleResult', 'getArenaInfo', 'getArenaInfoStr', 'getMinimapInfo',
                  'getPlayerInfo', 'getPlayers', 'getConsumableInfo', 'getTeamInfo',
                  'getDamageStat', 'getVisibilityInfo', 'playersInfo', 'selfPlayerInfo',
-                 'getPlayerConsumables', 'getPlayerHealth', 'getEntityPosition')
+                 'getPlayerConsumables', 'getPlayerHealth', 'getEntityPosition',
+                 # ---- 航空中队 / 飞机（航母分析用，2026-10-24 新增探测）----
+                 'getPlaneInfo', 'getSquadronInfo', 'getSquadrons', 'getAircraftInfo',
+                 'getAircraft', 'getPlanes', 'getSelfPlaneInfo', 'getPlayerPlanes',
+                 'getAirGroupInfo', 'getAirGroup', 'getSquadronHealth', 'getPlaneHealth',
+                 'getCurrentSquadron', 'getActiveSquadron', 'selfSquadronInfo',
+                 'getPlaneStatistics', 'getAirDefenseInfo', 'getAntiAirInfo',
+                 # ---- 烟幕 / 环境区域（8.5 战斗事件提示用）----
+                 'getSmokeInfo', 'getSmokes', 'getSmokeScreens', 'getWeatherInfo',
+                 'getWeather', 'getStormInfo', 'getCycloneInfo', 'getZoneInfo',
+                 'getCapturePoints', 'getCapturePointInfo', 'getMapZones',
+                 # ---- 视野 / 点亮 ----
+                 'getVisionInfo', 'getSpottedInfo', 'getVisibilityData',
+                 'getDetectedInfo', 'getRadarInfo', 'getHydroInfo',
+                 # ---- 瞄准 / 锁定（判断我当前瞄谁）----
+                 'getAimInfo', 'getLockedTarget', 'getTargetInfo', 'getGunInfo',
+                 'getReloadInfo', 'getTurretInfo')
 
 _PLAYER_FIELD_NAMES = (
     'position', 'pos', 'coordinates', 'coords', 'x', 'y', 'z',
@@ -437,7 +453,18 @@ _EVENT_EXTRA = (
     'onConsumableUsed', 'onConsumable', 'onTorpedoHit', 'onMinimapVisionInfo',
     'onMinimapUpdate', 'onArenaStateReceived', 'onPlayerStateChanged', 'onEntityState',
     'onChatMessage', 'onRibbon', 'onShellInfo', 'onFlashReady', 'onUiReady',
+    # ---- 2026-10-24 新增：航空 / 环境 / 视野 相关事件名猜测 ----
+    'onSquadronStart', 'onSquadronEnd', 'onSquadronChanged', 'onSquadronHealthChanged',
+    'onPlaneCreated', 'onPlaneDestroyed', 'onPlaneKilled', 'onPlaneAttacked',
+    'onAirGroupStart', 'onAirGroupEnd', 'onAirGroupChanged',
+    'onSmokeCreated', 'onSmokeDestroyed', 'onSmokeChanged', 'onSmokeScreenCreated',
+    'onWeatherChanged', 'onWeatherStart', 'onStormStarted', 'onStormEnded',
+    'onCycloneStarted', 'onCycloneEnded',
+    'onShipSpotted', 'onShipDetected', 'onShipVisibleChanged', 'onVisionChanged',
+    'onRadarDetected', 'onHydroDetected', 'onCapturePointChanged', 'onZoneChanged',
+    'onReloadChanged', 'onAmmoChanged', 'onTargetLocked', 'onTargetChanged',
 )
+
 
 
 def _enum_target(obj, names, limit=400):
@@ -570,16 +597,37 @@ def _run_capabilities():
             caps['player_obj_fields'] = 'ERR ' + repr(e)[:80]
 
         caps['replay'] = _enum_target(_get_builtin('replay'), _REPLAY_NAMES)
+        # ui：游戏内面板/绘制的正规入口。
+        # 2026-10-24 从 TTaroModUtils（在用户机器上实测运行正常）源码里证实存在：
+        #   ui.createUiElement() / ui.addDataComponentWithId(eid, key, dict)
+        #   ui.updateUiElementData(eid, dict) / ui.deleteUiElement(eid)
         caps['ui'] = _enum_target(_get_builtin('ui'), (
+            # ---- TTaroModUtils 实测可用的四个 ----
+            'createUiElement', 'addDataComponentWithId', 'updateUiElementData',
+            'deleteUiElement',
+            # ---- 消息/提示类 ----
             'showMessage', 'addMessage', 'showHint', 'addHint', 'showNotification',
             'notify', 'setVisible', 'addUiMessage', 'createMarker', 'addMarker',
-            'removeMarker', 'showPanel', 'logInfo', 'getWindow', 'callFlash'))
+            'removeMarker', 'showPanel', 'logInfo', 'getWindow', 'callFlash',
+            # ---- 其它可能 ----
+            'addUiElement', 'removeUiElement', 'setUiElementData', 'getUiElement',
+            'createElement', 'addElement', 'updateElement', 'deleteElement',
+            'setData', 'getData', 'subscribe', 'sendEvent'))
+        # dataHub：实体-组件模型。TTaroModUtils 实测 getSingleEntity('stage') 可用。
         caps['dataHub'] = _enum_target(_get_builtin('dataHub'), (
+            'getSingleEntity', 'getEntity', 'getEntities', 'getEntityById',
             'getEntityClassName', 'getContent', 'getCollectionByDataChannelID',
-            'collectionMemberWasAddedExternally', 'getData', 'subscribe'))
+            'collectionMemberWasAddedExternally', 'getData', 'subscribe',
+            'getComponent', 'getComponents', 'query', 'find', 'get'))
+        # callbacks：定时器。TTaroModUtils 实测 callback/cancel/perTick 可用。
+        caps['callbacks'] = _enum_target(_get_builtin('callbacks'), (
+            'callback', 'cancel', 'perTick', 'perSecond', 'setTimeout', 'setInterval',
+            'clearTimeout', 'clearInterval', 'schedule', 'addCallback', 'removeCallback'))
         caps['utils'] = _enum_target(_get_builtin('utils'), (
             'getShipName', 'getShipType', 'getShipTier', 'getPlayerName', 'getTeamId',
-            'worldToScreen', 'getDistance', 'logInfo', 'logError'))
+            'worldToScreen', 'getDistance', 'logInfo', 'logError',
+            # TTaroModUtils 实测可用
+            'getModDir', 'jsonDecode', 'jsonEncode'))
         caps['debug_text'] = {}
         for src in ('DebugTextDrawer', 'debugTextDrawer', 'PyDebugTextDrawer'):
             o = _get_builtin(src)
@@ -637,6 +685,188 @@ def _run_capabilities():
         _caps_done = True
     except Exception as e:
         _write('capabilities.json', {'ts': _now(), 'fatal': repr(e)[:200]})
+
+
+# ============================================================
+#  实时数据扩展探针（2026-10-24 新增）
+#
+#  【为什么需要】
+#  我们现在只确认了 getPlayersInfo / getPlayerShipInfo 两条链能用，
+#  但航母分析需要「我方航空中队血量」、事件提示需要「烟幕/气旋区域」，
+#  这两块的数据源从未验证过。与其猜，不如在对局中每 5 秒真调一遍，
+#  把「哪个方法存在、返回什么形状、字段有哪些」全部落盘。
+#
+#  【设计原则】
+#    · 只 getattr + 调用，不改任何游戏状态（纯只读）
+#    · 只调无参方法（有参方法传 None/首个 eid 试一次，失败就记 ERR）
+#    · 结果去重后写 probe_live.json，最多保留最近 60 条不同 (方法, 结果签名)
+#    · 任何异常都吞掉，绝不影响对局
+# ============================================================
+
+_PROBE_INTERVAL = 5.0
+_probe_last = 0.0
+_probe_seen = {}
+_probe_hits = {}
+
+# 值得每局都试一次的「无参」读取方法（航空/环境/视野/瞄准）
+_PROBE_NOARG = (
+    # 航空中队
+    'getPlaneInfo', 'getSquadronInfo', 'getSquadrons', 'getAircraftInfo',
+    'getAircraft', 'getPlanes', 'getSelfPlaneInfo', 'getPlayerPlanes',
+    'getAirGroupInfo', 'getAirGroup', 'getCurrentSquadron', 'getActiveSquadron',
+    'selfSquadronInfo', 'getPlaneStatistics', 'getAirDefenseInfo', 'getAntiAirInfo',
+    # 烟幕 / 天气 / 区域
+    'getSmokeInfo', 'getSmokes', 'getSmokeScreens', 'getWeatherInfo', 'getWeather',
+    'getStormInfo', 'getCycloneInfo', 'getZoneInfo', 'getCapturePoints',
+    'getCapturePointInfo', 'getMapZones',
+    # 视野 / 点亮
+    'getVisionInfo', 'getSpottedInfo', 'getVisibilityData', 'getDetectedInfo',
+    'getRadarInfo', 'getHydroInfo',
+    # 瞄准 / 装填 / 锁定
+    'getAimInfo', 'getLockedTarget', 'getTargetInfo', 'getGunInfo',
+    'getReloadInfo', 'getTurretInfo',
+    # 自身状态
+    'getSelfPlayerInfo', 'getBattleStatistics', 'getArenaInfoStr', 'getMinimapInfo',
+)
+
+# 返回对象上值得试探的字段（比 _PLAYER_FIELD_NAMES 更宽）
+_PROBE_FIELDS = (
+    # 航空
+    'planes', 'plane', 'aircraft', 'squadron', 'squadrons', 'airGroup', 'airGroups',
+    'currentSquadron', 'activeSquadron', 'planeCount', 'planesAlive', 'planesTotal',
+    'planeHealth', 'squadronHealth', 'squadronHp', 'aircraftHp', 'maxHealth',
+    'isSquadronAlive', 'squadronType', 'planeType', 'attackType', 'ammoType',
+    # 烟幕 / 天气 / 区域
+    'smokes', 'smoke', 'smokeScreens', 'smokeScreen', 'smokeRadius', 'smokePosition',
+    'weather', 'weatherType', 'storm', 'cyclone', 'zones', 'capturePoints', 'points',
+    # 视野
+    'visible', 'isVisible', 'spotted', 'isSpotted', 'detected', 'detectedBy',
+    'visibility', 'vision', 'spottedBy', 'radar', 'hydro', 'radarRange',
+    # 瞄准 / 锁定
+    'target', 'lockedTarget', 'targetId', 'aim', 'gun', 'guns', 'reload', 'reloadLeft',
+    # 位置（万一有）
+    'position', 'pos', 'worldPosition', 'x', 'y', 'z', 'yaw', 'heading', 'speed',
+    # 通用
+    'id', 'name', 'teamId', 'team', 'isBot', 'isOwn', 'isAlive', 'health', 'hp',
+)
+
+
+def _probe_signature(v):
+    """给一个返回值算个「形状签名」，用于去重：只关心类型与键名，不关心数值。"""
+    try:
+        if isinstance(v, (int, long, float, bool)):
+            return 'num'
+        if isinstance(v, (str, unicode)):
+            return 'str'
+        if isinstance(v, dict):
+            return 'dict:' + ','.join(sorted([str(k) for k in v.keys()])[:20])
+        if isinstance(v, (list, tuple)):
+            if not v:
+                return 'list:empty'
+            return 'list[%d]:%s' % (len(v), type(v[0]).__name__)
+    except Exception:
+        pass
+    try:
+        return 'obj:' + type(v).__name__
+    except Exception:
+        return '?'
+
+
+def _probe_live():
+    """对局中每 5 秒调一遍所有候选方法，把命中的写进 probe_live.json。"""
+    global _probe_last
+    try:
+        now = time.time()
+        if now - _probe_last < _PROBE_INTERVAL:
+            return
+        _probe_last = now
+
+        b = _get_builtin('battle')
+        if b is None:
+            return
+
+        changed = False
+        for fn_name in _PROBE_NOARG:
+            try:
+                fn = getattr(b, fn_name)
+            except Exception:
+                continue
+            if not callable(fn):
+                continue
+            try:
+                r = fn()
+            except Exception as e:
+                sig = 'CALL_ERR ' + repr(e)[:60]
+                key = fn_name + '|' + sig
+                if key not in _probe_seen:
+                    _probe_seen[key] = True
+                    _probe_hits[fn_name] = sig
+                    changed = True
+                continue
+
+            sig = _probe_signature(r)
+            key = fn_name + '|' + sig
+            if key in _probe_seen:
+                continue
+            _probe_seen[key] = True
+            changed = True
+
+            entry = {'shape': sig}
+            # 对 dict / list 取前几项，把字段名与样例值记下来
+            try:
+                if isinstance(r, dict) and len(r) > 0:
+                    k0 = r.keys()[0]
+                    entry['sample_key'] = str(k0)
+                    entry['sample_value_type'] = type(r[k0]).__name__
+                    if isinstance(r[k0], dict):
+                        entry['fields'] = _enum_target(r[k0], _PROBE_FIELDS)
+                    elif isinstance(r[k0], (int, long, float, bool, str, unicode)):
+                        entry['sample_value'] = repr(r[k0])[:60]
+                    entry['count'] = len(r)
+                elif isinstance(r, (list, tuple)) and len(r) > 0:
+                    v0 = r[0]
+                    entry['count'] = len(r)
+                    entry['sample_value_type'] = type(v0).__name__
+                    if isinstance(v0, dict):
+                        entry['fields'] = _enum_target(v0, _PROBE_FIELDS)
+                    elif isinstance(v0, (int, long, float, bool, str, unicode)):
+                        entry['sample_value'] = repr(v0)[:60]
+                else:
+                    entry['fields'] = _enum_target(r, _PROBE_FIELDS)
+                    if isinstance(r, (int, long, float, bool, str, unicode)):
+                        entry['value'] = repr(r)[:60]
+            except Exception as e:
+                entry['enum_err'] = repr(e)[:80]
+
+            _probe_hits[fn_name] = entry
+
+        if changed:
+            _write('probe_live.json', {
+                'ts': _now(),
+                'clock': _battle_clock(),
+                'hits': _probe_hits,
+            })
+    except Exception:
+        pass
+
+
+def _battle_clock():
+    """尽力猜一个"开局至今秒数"（拿不到返回 None）。"""
+    try:
+        for fn in ('getBattleStatistics', 'getArenaInfoStr'):
+            b = _get_builtin('battle')
+            f = getattr(b, fn, None)
+            if f is None:
+                continue
+            r = f()
+            if isinstance(r, dict):
+                for k in ('duration_sec', 'life_time_sec', 'battle_time', 'time'):
+                    if k in r:
+                        return r[k]
+    except Exception:
+        pass
+    return None
+
 
 
 # ============================================================
@@ -1101,6 +1331,11 @@ def _watchdog_tick():
                 _write_ready('connected')
             if _battle_active:
                 _collect_players()
+                # 扩展探针：航空/烟幕/视野接口逐项试探（每 5 秒，只读）
+                try:
+                    _probe_live()
+                except Exception:
+                    pass
         if _battle_active and (not _caps_done) and _caps_at > 0 and now >= _caps_at:
             if _caps_phase == 0:
                 _caps_phase = 1

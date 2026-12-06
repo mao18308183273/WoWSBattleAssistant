@@ -10,6 +10,9 @@ namespace WoWSBattleAssistant.Services;
 /// </summary>
 public static class AppLog
 {
+    /// <summary>单个日志文件的大小上限（8MB）。超过就轮转成 app.log.1，只保留一个旧文件。</summary>
+    private const long MaxLogBytes = 8L * 1024 * 1024;
+
     private static readonly object _lock = new();
     private static string? _logPath;
 
@@ -45,10 +48,27 @@ public static class AppLog
             var line = $"{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff} [{level}] {message}{Environment.NewLine}";
             lock (_lock)
             {
+                RotateIfTooLarge();
                 File.AppendAllText(LogPath, line, Encoding.UTF8);
             }
         }
         catch { /* 日志写入失败不影响主流程 */ }
+    }
+
+    /// <summary>
+    /// 写之前检查大小，超过 8MB 就轮转为 app.log.1（覆盖旧的 .1，只保留一份）。
+    /// 长期挂着跑时日志会无限增长，实测一天就能写掉几 MB。
+    /// </summary>
+    private static void RotateIfTooLarge()
+    {
+        try
+        {
+            var path = LogPath;
+            var info = new FileInfo(path);
+            if (!info.Exists || info.Length < MaxLogBytes) return;
+            File.Move(path, path + ".1", overwrite: true);
+        }
+        catch { /* 轮转失败（文件被占用等）就继续往原文件追加，不能因为日志把主流程搞崩 */ }
     }
 
     /// <summary>读取最近 N 行日志</summary>

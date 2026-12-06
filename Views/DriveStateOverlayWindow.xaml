@@ -1,0 +1,58 @@
+<Window x:Class="WoWSBattleAssistant.Views.DriveStateOverlayWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="智驾状态"
+        Width="380" Height="86"
+        WindowStyle="None"
+        AllowsTransparency="True"
+        Background="Transparent"
+        ShowInTaskbar="False"
+        ShowActivated="False"
+        Focusable="False"
+        ResizeMode="NoResize"
+        Topmost="True"
+        WindowStartupLocation="Manual"
+        IsHitTestVisible="False"
+        FontFamily="Microsoft YaHei UI">
+    <Border x:Name="Card"
+            CornerRadius="10"
+            Background="#E6151B22"
+            BorderBrush="#FF5D6575"
+            BorderThickness="1"
+            Padding="12,8">
+        <Grid>
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="18"/>
+                <ColumnDefinition Width="*"/>
+            </Grid.ColumnDefinitions>
+
+            <Ellipse x:Name="Dot"
+                     Grid.Column="0"
+                     Width="10" Height="10"
+                     VerticalAlignment="Top"
+                     Margin="0,5,0,0"
+                     Fill="#FF5D6575"/>
+
+            <StackPanel Grid.Column="1">
+                <TextBlock x:Name="TxtTitle"
+                           Text="手动驾驶"
+                           FontSize="15"
+                           FontWeight="SemiBold"
+                           Foreground="#FFF2F5FA"
+                           TextTrimming="CharacterEllipsis"/>
+                <TextBlock x:Name="TxtDetail"
+                           Text=""
+                           FontSize="12"
+                           Foreground="#FFB9C4D4"
+                           Margin="0,3,0,0"
+                           TextTrimming="CharacterEllipsis"/>
+                <TextBlock x:Name="TxtFooter"
+                           Text="AI 智驾未接管"
+                           FontSize="10.5"
+                           Foreground="#FF8C99AB"
+                           Margin="0,2,0,0"
+                           TextTrimming="CharacterEllipsis"/>
+            </StackPanel>
+        </Grid>
+    </Border>
+</Window>

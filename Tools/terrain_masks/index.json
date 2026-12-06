@@ -1,0 +1,344 @@
+[
+ {
+  "key": "00_CO_ocean",
+  "size": 1200.0,
+  "grid": 256,
+  "land": 0
+ },
+ {
+  "key": "01_solomon_islands",
+  "size": 1000.0,
+  "grid": 256,
+  "land": 9100
+ },
+ {
+  "key": "04_Archipelago",
+  "size": 1000.0,
+  "grid": 256,
+  "land": 3447
+ },
+ {
+  "key": "05_Ring",
+  "size": 1200.0,
+  "grid": 256,
+  "land": 4250
+ },
+ {
+  "key": "08_NE_passage",
+  "size": 1200.0,
+  "grid": 256,
+  "land": 8259
+ },
+ {
+  "key": "10_NE_big_race",
+  "size": 1000.0,
+  "grid": 256,
+  "land": 14953
+ },
+ {
+  "key": "13_OC_new_dawn",
+  "size": 1200.0,
+  "grid": 256,
+  "land": 4264
+ },
+ {
+  "key": "14_Atlantic",
+  "size": 1400.0,
+  "grid": 256,
+  "land": 4538
+ },
+ {
+  "key": "15_NE_north",
+  "size": 1600.0,
+  "grid": 256,
+  "land": 3632
+ },
+ {
+  "key": "16_OC_bees_to_honey",
+  "size": 1600.0,
+  "grid": 256,
+  "land": 3883
+ },
+ {
+  "key": "17_NA_fault_line",
+  "size": 1400.0,
+  "grid": 256,
+  "land": 5945
+ },
+ {
+  "key": "18_NE_ice_islands",
+  "size": 1400.0,
+  "grid": 256,
+  "land": 3067
+ },
+ {
+  "key": "19_OC_prey",
+  "size": 1400.0,
+  "grid": 256,
+  "land": 4268
+ },
+ {
+  "key": "20_NE_two_brothers",
+  "size": 1400.0,
+  "grid": 256,
+  "land": 5814
+ },
+ {
+  "key": "22_tierra_del_fuego",
+  "size": 1600.0,
+  "grid": 256,
+  "land": 3046
+ },
+ {
+  "key": "23_Shards",
+  "size": 1400.0,
+  "grid": 256,
+  "land": 6722
+ },
+ {
+  "key": "25_sea_hope",
+  "size": 1600.0,
+  "grid": 256,
+  "land": 4112
+ },
+ {
+  "key": "28_naval_mission",
+  "size": 1400.0,
+  "grid": 256,
+  "land": 3439
+ },
+ {
+  "key": "33_new_tierra",
+  "size": 800.0,
+  "grid": 256,
+  "land": 2995
+ },
+ {
+  "key": "34_OC_islands",
+  "size": 800.0,
+  "grid": 256,
+  "land": 4349
+ },
+ {
+  "key": "35_NE_north_winter",
+  "size": 1600.0,
+  "grid": 256,
+  "land": 4282
+ },
+ {
+  "key": "37_Ridge",
+  "size": 1600.0,
+  "grid": 256,
+  "land": 5096
+ },
+ {
+  "key": "38_Canada",
+  "size": 1600.0,
+  "grid": 256,
+  "land": 3683
+ },
+ {
+  "key": "40_Okinawa",
+  "size": 1400.0,
+  "grid": 256,
+  "land": 9144
+ },
+ {
+  "key": "41_Conquest",
+  "size": 1400.0,
+  "grid": 256,
+  "land": 4103
+ },
+ {
+  "key": "42_Neighbors",
+  "size": 1400.0,
+  "grid": 256,
+  "land": 11910
+ },
+ {
+  "key": "44_Path_warrior",
+  "size": 1600.0,
+  "grid": 256,
+  "land": 3097
+ },
+ {
+  "key": "45_Zigzag",
+  "size": 1600.0,
+  "grid": 256,
+  "land": 2913
+ },
+ {
+  "key": "46_Estuary",
+  "size": 1400.0,
+  "grid": 256,
+  "land": 6467
+ },
+ {
+  "key": "47_Sleeping_Giant",
+  "size": 1400.0,
+  "grid": 256,
+  "land": 4425
+ },
+ {
+  "key": "50_Gold_harbor",
+  "size": 1400.0,
+  "grid": 256,
+  "land": 4234
+ },
+ {
+  "key": "51_Greece",
+  "size": 1400.0,
+  "grid": 256,
+  "land": 3890
+ },
+ {
+  "key": "52_Britain",
+  "size": 1400.0,
+  "grid": 256,
+  "land": 5316
+ },
+ {
+  "key": "53_Shoreside",
+  "size": 1400.0,
+  "grid": 256,
+  "land": 2961
+ },
+ {
+  "key": "54_Faroe",
+  "size": 1600.0,
+  "grid": 256,
+  "land": 15189
+ },
+ {
+  "key": "55_Seychelles",
+  "size": 1600.0,
+  "grid": 256,
+  "land": 2755
+ },
+ {
+  "key": "56_AngelWings",
+  "size": 1600.0,
+  "grid": 256,
+  "land": 5831
+ },
+ {
+  "key": "58_RidgeNew",
+  "size": 1600.0,
+  "grid": 256,
+  "land": 4179
+ },
+ {
+  "key": "Dock_BDAY2024",
+  "size": 0.0,
+  "grid": 256,
+  "land": 0
+ },
+ {
+  "key": "Dock_Kure",
+  "size": 0.0,
+  "grid": 256,
+  "land": 47215
+ },
+ {
+  "key": "Dock_StarTrek",
+  "size": 0.0,
+  "grid": 256,
+  "land": 33194
+ },
+ {
+  "key": "Dock_ocean",
+  "size": 0.0,
+  "grid": 256,
+  "land": 0
+ },
+ {
+  "key": "e02_Halloween_2017",
+  "size": 0.0,
+  "grid": 256,
+  "land": 4985
+ },
+ {
+  "key": "e04_Halloween_2018",
+  "size": 0.0,
+  "grid": 256,
+  "land": 6933
+ },
+ {
+  "key": "e09_Halloween_2019",
+  "size": 0.0,
+  "grid": 256,
+  "land": 6133
+ },
+ {
+  "key": "e14_ModernEra",
+  "size": 0.0,
+  "grid": 256,
+  "land": 2238
+ },
+ {
+  "key": "r01_military_navigation",
+  "size": 0.0,
+  "grid": 256,
+  "land": 1765
+ },
+ {
+  "key": "s01_NavalBase",
+  "size": 0.0,
+  "grid": 256,
+  "land": 17027
+ },
+ {
+  "key": "s02_Naval_Defense",
+  "size": 0.0,
+  "grid": 256,
+  "land": 7488
+ },
+ {
+  "key": "s03_Labyrinth",
+  "size": 0.0,
+  "grid": 256,
+  "land": 6880
+ },
+ {
+  "key": "s06_Atoll",
+  "size": 0.0,
+  "grid": 256,
+  "land": 3947
+ },
+ {
+  "key": "s07_Advance",
+  "size": 0.0,
+  "grid": 256,
+  "land": 12965
+ },
+ {
+  "key": "s09_LePVE",
+  "size": 0.0,
+  "grid": 256,
+  "land": 3457
+ },
+ {
+  "key": "s10_USS_CL",
+  "size": 0.0,
+  "grid": 256,
+  "land": 23288
+ },
+ {
+  "key": "s12_WW2_OP1",
+  "size": 0.0,
+  "grid": 256,
+  "land": 3633
+ },
+ {
+  "key": "s13_WW2_OP2",
+  "size": 0.0,
+  "grid": 256,
+  "land": 4957
+ },
+ {
+  "key": "s14_WW2_OP3",
+  "size": 0.0,
+  "grid": 256,
+  "land": 4293
+ }
+]

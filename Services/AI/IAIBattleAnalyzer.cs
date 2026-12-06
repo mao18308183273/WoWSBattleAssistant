@@ -1,4 +1,5 @@
 using System.IO;
+using System.Linq;
 using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Text;
@@ -24,6 +25,47 @@ public interface IAIBattleAnalyzer
     /// 阵容图无法直接区分"用户自己的船"，故我方全部返回到 Allies，由 UI 让用户指定。
     /// </summary>
     Task<ShipRecognitionResult> RecognizeShipsAsync(BitmapSource lineupImage, CancellationToken ct = default);
+
+    /// <summary>
+    /// 轻量纯文本补全：一句提示词 → 一段正文。
+    ///
+    /// 【为什么不复用 AnalyzeAsync】
+    /// AnalyzeAsync 是"完整战局分析"，每次都要拼知识库、实时数据、截图，
+    /// 并被四段式输出格式约束。点亮决策、工具调用、制裁检测这些场景要的是
+    /// "给一段提示词，拿一段能解析的文本"，走 AnalyzeAsync 会又慢又不听话。
+    ///
+    /// 【实现约定】
+    /// · 不带图（调用方要图就自己上传后再把结果当文本喂进来）
+    /// · 不带会话历史（但可传 sessionHint 让 DeepSeek 复用会话，避免每次新开对话）
+    /// · 失败时返回 Success=false + Error，**不抛异常**（调用方多是后台线程）
+    /// </summary>
+    Task<AiTextResult> CompleteTextAsync(
+        string systemPrompt,
+        string userPrompt,
+        CancellationToken ct = default);
+
+    /// <summary>
+    /// 结构化输出调用：一句提示词 → 可解析的结构化字段。
+    ///
+    /// 内部流程（见 <see cref="StructuredOutput"/>）：
+    ///   抽取 JSON → 按 schema 校验 → 失败则带着**具体错误**纠偏重试一次 → 仍失败则降级。
+    /// </summary>
+    /// <param name="schema">字段定义。</param>
+    /// <param name="onRaw">可选回调：拿到模型原始回复（调试用）。</param>
+    Task<StructuredResult> CompleteStructuredAsync(
+        string systemPrompt,
+        string userPrompt,
+        IReadOnlyList<StructuredSchema> schema,
+        Action<string>? onRaw = null,
+        CancellationToken ct = default);
+
+    /// <summary>
+    /// 流式纯文本补全：每个增量回调一次 <paramref name="onChunk"/>，最终返回完整结果。
+    /// 对话面板要"逐字出字"的观感（对齐 DSH 的流式渲染）；不支持流式的实现可以
+    /// 一次性把全文当最后一个 chunk 抛出去。
+    /// </summary>
+    Task<AiTextResult> CompleteTextStreamAsync(
+        string systemPrompt, string userPrompt, Action<string>? onChunk, CancellationToken ct = default);
 }
 
 /// <summary>
@@ -37,9 +79,35 @@ public abstract class OpenAICompatibleAnalyzer : IAIBattleAnalyzer
     protected abstract string ApiKey { get; }
     public abstract string ProviderName { get; }
 
+    /// <summary>
+    /// 该提供方是否支持图片输入。默认 true（GLM/Qwen 都是视觉模型）；
+    /// 纯文本模型（如 DeepSeek 官方 API）override 成 false ——
+    /// <see cref="BuildPayload"/> 会把图片丢掉，避免整个请求 400。
+    /// </summary>
+    protected virtual bool SupportsVision => true;
+
+    /// <summary>
+    /// 采样温度。战术建议要的是"稳"，所以默认 0.3。
+    /// 以前是硬编码在请求体里的，用户无法调整（审计发现的缺陷）；
+    /// 现在由 AIAnalyzerFactory 从设置注入，三家提供方统一生效。
+    /// </summary>
+    public double Temperature { get; set; } = 0.3;
+
+    /// <summary>
+    /// 单次回复的最大 token 数。默认 4096。
+    /// 太小会截断分析、太大会浪费额度，所以做成可配置。
+    /// </summary>
+    public int MaxOutputTokens { get; set; } = 4096;
+
     protected virtual string DefaultSystemPrompt =>
         """
         你是《战舰世界》(World of Warships) 资深战术助手，擅长结合阵容面板、小地图、战舰参数和玩家战绩做局势判断与威胁评估。
+
+        【硬性约束——违反这些等于给用户错误情报】
+        - **禁止编造环境**：除非【实时数据】里明确写了地形/岛屿/礁石/掩体/烟幕，否则绝对不能提"借助岛屿接近""利用岛群掩护""拉烟""躲到山后"这类话。我们没有地形数据，说这些就是瞎编。
+        - **禁止臆断装备状态**：不得说"用鱼雷收掉""鱼雷已装填"，除非数据里给了鱼雷装填/可用状态。没给就当未知，不要提。
+        - **禁止臆断距离/方位**：只用数据里给出的公里数和方位词；没有就别说。
+        - 数据不足时，正确做法是直说"缺少 X 信息"，而不是用常识补全。
 
         【输入】
         - 阵容面板截图：含双方"玩家名+舰船名"。请你自行看图判断敌我——用户战舰所在一方为我方（辅助判断方法提供的截图顶部会有"队友"和"敌方"两种标识：1. 只有队友：下面全是队友。2. 有敌方：下面就是敌人。"队友"是绿色衬底，"敌方"是红色衬底，在绿色和红色衬底下面，才是双方的人和战舰。），不要假设左右分布（随机/排位/行动等模式阵容面板左右不同）。
@@ -99,6 +167,17 @@ public abstract class OpenAICompatibleAnalyzer : IAIBattleAnalyzer
         4.【整局局势与策略】结合小地图双方位置分布（若有红色敌舰）给出整体走向与关键决策（推进/转场/控点/视野/集火）。若敌方未点亮，给出开局预案。
 
         所有建议必须落到本局具体舰船和位置上，禁止与局势无关的通用套话。
+
+        【可选：结构化走位路线】
+        如果本局需要明确的走位建议（开局路线、撤离路线、集结点），在四部分正文之后**另起一行**，
+        追加一个 JSON 代码块。程序会把它画到游戏小地图上，玩家不用读文字就能看到路线。
+        格式（坐标用米，地图中心为 (0,0)，x 向东为正、z 向北为正；拿不到精确坐标时宁可不给，也不要编）：
+        ```json
+        {"routes":[{"label":"开局走位","kind":0,"points":[[-1200,800],[-600,300],[0,-200]]}],
+         "spawns":[{"label":"敌方主力","x":3200,"z":-2400,"enemy":true}]}
+        ```
+        kind：0=建议路线（绿）、1=危险区（红）、2=集结点（蓝）。
+        没有可靠坐标就不输出这个 JSON 块，不要为了凑格式编造坐标。
         """;
 
     private static readonly HttpClient HttpClient = new() { Timeout = TimeSpan.FromMinutes(3) };
@@ -121,8 +200,11 @@ public abstract class OpenAICompatibleAnalyzer : IAIBattleAnalyzer
                 if (request.LineupImage != null && string.IsNullOrWhiteSpace(request.LineupImageBase64))
                     request.LineupImageBase64 = ScreenCaptureService.EncodeToBase64(request.LineupImage);
 
+                // 没截图也要能分析：只靠文本上下文（阵容 / 地图 / 天气 / 时长 / 实时数据 / 战绩）。
+                // 以前这里直接抛异常，结果"没框选小地图 → 每局分析都失败"，
+                // 日志里只会反复出现"缺少小地图截图"，用户以为 AI 坏了。
                 if (string.IsNullOrWhiteSpace(request.ImageBase64))
-                    throw new InvalidOperationException("缺少小地图截图。");
+                    AppLog.Warn($"{ProviderName}：未提供小地图截图，本次为纯文本分析（精度略降）。");
             }
 
             var systemPrompt = string.IsNullOrWhiteSpace(request.SystemPrompt)
@@ -140,7 +222,10 @@ public abstract class OpenAICompatibleAnalyzer : IAIBattleAnalyzer
                 var images = new List<string>();
                 if (!string.IsNullOrWhiteSpace(request.LineupImageBase64))
                     images.Add(request.LineupImageBase64);
-                images.Add(request.ImageBase64);
+                // ⚠ 只添加**非空**的 base64：没有截图时无条件 Add 会拼出 "data:image/png;base64,"，
+                // GLM / Qwen 会直接判成非法图片返回 400（整局分析失败）。
+                if (!string.IsNullOrWhiteSpace(request.ImageBase64))
+                    images.Add(request.ImageBase64);
                 payload = BuildPayload(systemPrompt, userText, stream: true, images.ToArray());
             }
             var httpReq = new HttpRequestMessage(HttpMethod.Post, $"{BaseUrl}/chat/completions");
@@ -241,6 +326,15 @@ public abstract class OpenAICompatibleAnalyzer : IAIBattleAnalyzer
         sb.AppendLine($"【本局所有舰船】{req.AllShips}" +
             (req.LineupFromAutoDetect ? "（来自游戏数据，100%准确）" : "（仅供参考，可能有误，请以阵容图为准）"));
         sb.AppendLine();
+
+        // 地图/天气/时长/人数：tempArenaInfo.json 里的权威值。
+        // 以前只读了舰船列表就丢掉，导致 AI 只能靠小地图截图"猜"地图和天气。
+        if (!string.IsNullOrWhiteSpace(req.BattleContextText))
+        {
+            sb.AppendLine(req.BattleContextText.TrimEnd());
+            sb.AppendLine();
+        }
+
         if (!string.IsNullOrWhiteSpace(req.PlayerThreatText))
             sb.AppendLine(req.PlayerThreatText);
         sb.AppendLine();
@@ -253,10 +347,27 @@ public abstract class OpenAICompatibleAnalyzer : IAIBattleAnalyzer
             sb.AppendLine(req.LiveBattleDataText.TrimEnd());
             sb.AppendLine();
         }
+
+        // 语音/面板直接提问：VoiceIntentRouter 会把问题放进 FollowUpQuestion，但 Conversation 为 null
+        // （没有多轮历史，追踪不到"追问"分支）。以前 BuildUserPrompt 完全不读这个字段，
+        // 于是模型只能盲答——用户问"我现在要不要撤"它却从头做整套四段式分析。
+        if (!string.IsNullOrWhiteSpace(req.FollowUpQuestion))
+        {
+            sb.AppendLine("【用户问题】" + req.FollowUpQuestion!.Trim());
+            sb.AppendLine("这是用户此刻直接问的一句话。请**先正面回答这个问题**（结论在前，2~4 句），" +
+                          "不要重复完整四段式分析，也不要要求用户再补充信息；上面的实时数据就是答题依据，" +
+                          "数据里没有的东西直说「缺少该信息」，不要编。");
+            sb.AppendLine();
+        }
+
         if (req.LineupFromAutoDetect)
             sb.AppendLine("以上阵容数据和阵营标签由游戏文件精确解析（100%准确），请直接基于此进行分析。威胁评估参考上方玩家战绩清单。");
         else
             sb.AppendLine("请按系统提示要求，结合阵容图自行识别敌我、玩家名和舰船名，完成四部分输出。威胁评估参考上方玩家战绩清单，但如清单与图片不符以图片为准。");
+
+        // 输出纪律 + 工具清单（同 DeepSeek 实现）
+        sb.AppendLine();
+        sb.AppendLine(AiToolProtocol.OutputDiscipline);
         return sb.ToString();
     }
 
@@ -301,22 +412,46 @@ public abstract class OpenAICompatibleAnalyzer : IAIBattleAnalyzer
         {
             model = Model,
             messages,
-            temperature = 0.3,
-            max_tokens = 4096,
+            temperature = Temperature,
+            max_tokens = MaxOutputTokens,
             stream = true
         };
         return JsonSerializer.Serialize(payload, JsonOpts);
     }
 
-    /// <summary>构造 OpenAI 兼容的请求体（支持多张图片）。stream=false 时返回普通 JSON，供识别阵容等短任务使用。</summary>
+    /// <summary>
+    /// 构造 OpenAI 兼容的请求体（支持多张图片）。stream=false 时返回普通 JSON，供识别阵容等短任务使用。
+    ///
+    /// 【无图必须走纯文本 content】
+    /// 以前不管有没有图都拼 contentList（哪怕里面只有一个 text 项），一旦调用方传进来空的
+    /// base64，就会生成 `{"type":"image_url","image_url":{"url":"data:image/png;base64,"}}`，
+    /// GLM / Qwen 直接 400。现在：过滤空 base64，过滤后一张不剩（或模型不支持视觉）时
+    /// `content` 用**字符串**，请求体里完全不出现 image_url 项。
+    /// </summary>
     protected virtual string BuildPayload(string systemPrompt, string userText, bool stream = true, params string[] imageBase64List)
     {
-        var contentList = new List<object>();
-        foreach (var img in imageBase64List)
+        var images = (imageBase64List ?? Array.Empty<string>())
+            .Where(img => !string.IsNullOrWhiteSpace(img))
+            .ToArray();
+
+        object userContent;
+        if (SupportsVision && images.Length > 0)
         {
-            contentList.Add(new { type = "image_url", image_url = new { url = $"data:image/png;base64,{img}" } });
+            var contentList = new List<object>();
+            foreach (var img in images)
+                contentList.Add(new { type = "image_url", image_url = new { url = $"data:image/png;base64,{img}" } });
+            contentList.Add(new { type = "text", text = userText });
+            userContent = contentList;
         }
-        contentList.Add(new { type = "text", text = userText });
+        else
+        {
+            if (images.Length > 0)
+            {
+                // 纯文本模型（DeepSeek 官方 API）：丢图比整个请求 400 好，至少文字分析还能跑
+                AppLog.Warn($"{ProviderName} 不支持图片，本次忽略 {images.Length} 张图（纯文本分析）。");
+            }
+            userContent = userText;
+        }
 
         var payload = new
         {
@@ -324,10 +459,10 @@ public abstract class OpenAICompatibleAnalyzer : IAIBattleAnalyzer
             messages = new object[]
             {
                 new { role = "system", content = systemPrompt },
-                new { role = "user", content = contentList }
+                new { role = "user", content = userContent }
             },
-            temperature = 0.3,
-            max_tokens = 4096,
+            temperature = Temperature,
+            max_tokens = MaxOutputTokens,
             stream = stream
         };
         return JsonSerializer.Serialize(payload, JsonOpts);
@@ -354,8 +489,154 @@ public abstract class OpenAICompatibleAnalyzer : IAIBattleAnalyzer
         Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping
     };
 
-    // ===== 阵容识别 =====
+    // ===== 轻量纯文本 / 结构化输出 =====
 
+    /// <summary>
+    /// 轻量纯文本补全。走 OpenAI 兼容的 chat/completions，不带图、不带历史。
+    /// 用 stream=false 一次性拿完整回复——结构化输出场景不需要流式。
+    /// </summary>
+    public virtual async Task<AiTextResult> CompleteTextAsync(
+        string systemPrompt,
+        string userPrompt,
+        CancellationToken ct = default)
+    {
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var result = new AiTextResult { ProviderName = ProviderName };
+        try
+        {
+            if (string.IsNullOrWhiteSpace(ApiKey))
+                throw new InvalidOperationException($"未配置 {ProviderName} 的 API Key，请在设置中填写。");
+
+            var payload = BuildPayload(systemPrompt, userPrompt, stream: false);
+            var httpReq = new HttpRequestMessage(HttpMethod.Post, $"{BaseUrl}/chat/completions");
+            httpReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", ApiKey);
+            httpReq.Content = new StringContent(payload, Encoding.UTF8, "application/json");
+
+            using var resp = await HttpClient.SendAsync(httpReq, ct);
+            var respJson = await resp.Content.ReadAsStringAsync(ct);
+            if (!resp.IsSuccessStatusCode)
+            {
+                result.Success = false;
+                result.Error = $"{ProviderName} API 返回 {resp.StatusCode}: {Truncate(respJson, 500)}";
+                result.Elapsed = sw.Elapsed;
+                return result;
+            }
+
+            result.Success = true;
+            result.Content = ParseContent(respJson);
+            result.Elapsed = sw.Elapsed;
+            return result;
+        }
+        catch (OperationCanceledException)
+        {
+            result.Success = false;
+            result.Error = "已取消。";
+            return result;
+        }
+        catch (Exception ex)
+        {
+            result.Success = false;
+            result.Error = ex.Message;
+            result.Elapsed = sw.Elapsed;
+            return result;
+        }
+    }
+
+    /// <summary>结构化输出调用（抽取→校验→纠偏重试→降级）。</summary>
+    public virtual Task<StructuredResult> CompleteStructuredAsync(
+        string systemPrompt,
+        string userPrompt,
+        IReadOnlyList<StructuredSchema> schema,
+        Action<string>? onRaw = null,
+        CancellationToken ct = default)
+        => StructuredCallRunner.RunAsync(CompleteTextAsync, systemPrompt, userPrompt, schema, onRaw, ct);
+
+    /// <summary>
+    /// 真正的流式实现（OpenAI 兼容 /chat/completions + SSE）。
+    /// 与 <see cref="AnalyzeAsync"/> 的解析逻辑一致，但只有纯文本、不带图、不带历史。
+    /// </summary>
+    public virtual async Task<AiTextResult> CompleteTextStreamAsync(
+        string systemPrompt, string userPrompt, Action<string>? onChunk, CancellationToken ct = default)
+    {
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var result = new AiTextResult { ProviderName = ProviderName };
+        try
+        {
+            if (string.IsNullOrWhiteSpace(ApiKey))
+                throw new InvalidOperationException($"未配置 {ProviderName} 的 API Key，请在设置中填写。");
+
+            var payload = BuildPayload(systemPrompt, userPrompt, stream: true);
+            using var httpReq = new HttpRequestMessage(HttpMethod.Post, $"{BaseUrl}/chat/completions");
+            httpReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", ApiKey);
+            httpReq.Content = new StringContent(payload, Encoding.UTF8, "application/json");
+
+            using var resp = await HttpClient.SendAsync(httpReq, HttpCompletionOption.ResponseHeadersRead, ct);
+            if (!resp.IsSuccessStatusCode)
+            {
+                var err = await resp.Content.ReadAsStringAsync(ct);
+                result.Success = false;
+                result.Error = $"{ProviderName} API 返回 {resp.StatusCode}: {Truncate(err, 400)}";
+                return result;
+            }
+
+            var sb = new StringBuilder();
+            using var stream = await resp.Content.ReadAsStreamAsync(ct);
+            using var reader = new StreamReader(stream, Encoding.UTF8);
+            while (!ct.IsCancellationRequested)
+            {
+                var line = await reader.ReadLineAsync(ct);
+                if (line == null) break;
+                if (!line.StartsWith("data: ")) continue;
+                var data = line[6..];
+                if (data == "[DONE]") break;
+                try
+                {
+                    var node = JsonNode.Parse(data);
+                    var delta = node?["choices"]?[0]?["delta"]?["content"]?.ToString();
+                    if (!string.IsNullOrEmpty(delta))
+                    {
+                        sb.Append(delta);
+                        onChunk?.Invoke(delta);
+                    }
+                }
+                catch { /* 跳过解析失败的行 */ }
+            }
+
+            result.Success = true;
+            result.Content = sb.ToString();
+            result.Elapsed = sw.Elapsed;
+            return result;
+        }
+        catch (OperationCanceledException)
+        {
+            result.Success = false;
+            result.Error = "已取消。";
+            return result;
+        }
+        catch (Exception ex)
+        {
+            result.Success = false;
+            result.Error = ex.Message;
+            result.Elapsed = sw.Elapsed;
+            return result;
+        }
+    }
+
+    /// <summary>
+    /// 原生工具调用循环（DeepSeek API / GLM / Qwen / 自定义 OpenAI 兼容端点）。
+    /// 与网页通道的文本 JSON 协议不同：使用 messages 历史、tool_calls 和 role=tool 回灌，
+    /// 工具结果作为独立消息发送，不拼进下一段用户提示词。
+    /// </summary>
+    public Task<AiTextResult> CompleteAgentAsync(
+        string systemPrompt,
+        string userPrompt,
+        IReadOnlyList<(string Role, string Text)> history,
+        Func<string, Task<string>> executeTool,
+        CancellationToken ct = default)
+        => OpenAiAgentRunner.RunAsync(BaseUrl, Model, ApiKey, ProviderName,
+            Temperature, MaxOutputTokens, systemPrompt, userPrompt, history, executeTool, ct);
+
+    // ===== 阵容识别 =====
     /// <summary>识别阵容图的系统提示词</summary>
     protected virtual string RecognitionSystemPrompt =>
         """

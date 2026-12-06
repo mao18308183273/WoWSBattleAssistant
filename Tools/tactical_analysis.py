@@ -52,13 +52,17 @@ except Exception:
 
 GAMEDATA = os.path.join(HERE, '_gamedata', 'data', 'scripts_entity', 'entity_defs')
 
-# ★ 坐标单位不是米：1 单位 = 8.15 米（见 coord_scale.py 的标定过程）
+# ★ 坐标单位不是米：1 世界单位 = 10 米（见 coord_scale.py）
 from coord_scale import K_METERS, to_meters
 STATS_DIR = os.path.join(HERE, '..', 'stats')
 THREAT_PATH = os.path.join(STATS_DIR, 'threat_map.json')
 
-GRID = 250.0 * 8.15          # ★ 网格边长也要换算：坐标单位 → 米
-NEAR_MISS_PAD = 60.0 * 8.15  # ★ 判定阈值同理
+# 【为什么是除法】这里要把"以米为单位的意图"换成"世界单位"，因为 _cell() 收到的是
+# 回放原始坐标（世界单位）。米 → 单位必须**除以** K_METERS（10 米 = 1 单位）。
+# 旧代码写成 `250.0 * 8.15`，方向反了：把 250 米算成 2037 单位（≈20 公里一格），
+# 热区被糊成一格；NEAR_MISS_PAD 同理被放大成 4890 米，几乎任何炮弹都算"覆盖我"。
+GRID = 250.0 / K_METERS          # 网格边长 25 世界单位 = 250 米
+NEAR_MISS_PAD = 60.0 / K_METERS  # 判定余量 6 世界单位 = 60 米
 
 
 def _cell(x, z):
@@ -417,7 +421,9 @@ def to_text(res, limit_threats=25):
         L.append('■ 敌方在本局出现最密集的区域（250 米网格，取样点数）')
         for k, v in sorted(heat.items(), key=lambda kv: -kv[1])[:6]:
             gx, gz = (int(x) for x in k.split(','))
-            cx, cz = gx * GRID + GRID / 2, gz * GRID + GRID / 2
+            # 网格号是世界单位，展示给玩家统一换成米（GRID 本身已是世界单位）
+            cx = to_meters(gx * GRID + GRID / 2)
+            cz = to_meters(gz * GRID + GRID / 2)
             L.append('  区域 (%5d, %5d) 方向 %-4s 采样 %4d' % (
                 cx, cz, '北' if cz > 150 else '南' if cz < -150 else '中', v))
     return '\n'.join(L)

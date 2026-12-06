@@ -1,0 +1,110 @@
+# ============================================================
+#  WowsBA Overlay —— 游戏内叠加层（v1）
+#
+#  完全借鉴 community mod "Speed Indicator"(sasagcy) 的已验证写法：
+#    · (def element X (_markerEntity:gfx))  把元素锚到具体实体上
+#    · (controller $Sector ...)             画圆弧/光环
+#    · (bind visible "...")                 条件显隐
+#    · 数据全部从 _markerEntity 的组件读，不依赖外部喂数据
+#
+#  为什么这么做：外部 WPF 透明窗口必须知道"小地图在哪、多大、几档缩放"，
+#  任何一环算错就整体偏移、还会挡视野。挂在实体上的绘制由游戏算坐标，
+#  天然跟随缩放/视角，也不会抢焦点。
+#
+#  v1 只做最可靠的两件事：
+#    1. 残血敌舰：红色光环
+#    2. 当前锁定目标：橙色加粗光环
+#  两个判定都只用实体自带的组件，不依赖我们的探针，因此可独立验证。
+# ============================================================
+
+(def constant WOWSBA_SETTINGS {
+	lowHealthPct: 0.30,
+	ringRadius: 30,
+	ringWidth: 4,
+	colorLowHp: 0x003030FF,
+	colorLocked: 0x0050E0FF,
+	alpha: 0.85
+})
+
+
+# ------------------------------------------------------------
+#  残血敌舰光环
+#  挂在船标实体上；只看 health / visibility / diplomacy
+# ------------------------------------------------------------
+(def element WowsBA_LowHpRing (_markerEntity:gfx) layout=true
+
+	(var hasHealth:bool = "_markerEntity != null && _markerEntity.hasComponent('health')")
+	(var hpAlive:bool = "hasHealth && _markerEntity.getComponent('health').isAlive"
+		 (event "_markerEntity.getComponent('health').evIsAliveChanged"))
+
+	(var hpCur:number = "hpAlive ? _markerEntity.getComponent('health').health : 0" (event "evEnterFrame"))
+	(var hpMax:number = "hasHealth ? _markerEntity.getComponent('health').maxHealth : 1")
+	(var hpPct:number = "hpMax > 0 ? hpCur / hpMax : 1")
+
+	(var hasVis:bool = "_markerEntity != null && _markerEntity.hasComponent('visibility')")
+	(var visWorld:bool = "hasVis && _markerEntity.getComponent('visibility').visible"
+		 (event "_markerEntity.getComponent('visibility').evChanged"))
+	(var visMap:bool = "hasVis && _markerEntity.getComponent('visibility').mapVisible"
+		 (event "_markerEntity.getComponent('visibility').evChanged"))
+
+	(var hasDip:bool = "_markerEntity != null && _markerEntity.hasComponent('diplomacyRelation')")
+	(var isEnemy:bool = "hasDip && _markerEntity.getComponent('diplomacyRelation').isEnemy")
+
+	(var show:bool = "hpAlive && visWorld && visMap && isEnemy && (hpPct <= WOWSBA_SETTINGS.lowHealthPct)")
+
+	(block
+		(bind visible "show")
+		(style
+			(position = "absolute")
+			(align = "center|middle")
+		)
+		(controller $Sector
+			(offset="-90")
+			(arc="360")
+			(radius="WOWSBA_SETTINGS.ringRadius")
+			(innerRadius="WOWSBA_SETTINGS.ringRadius - WOWSBA_SETTINGS.ringWidth")
+			(colors="[WOWSBA_SETTINGS.colorLowHp]")
+			(alphas="[WOWSBA_SETTINGS.alpha]")
+			(ratios=[255])
+		)
+	)
+)
+
+
+# ------------------------------------------------------------
+#  锁定目标光环
+#  用 target 组件的 flags & LOCKABLE_WEAPONS 判断
+#  —— 这正是需求「开镜识别当前瞄准的敌舰」的官方机制
+# ------------------------------------------------------------
+(def element WowsBA_LockedRing (_markerEntity:gfx) layout=true
+
+	(var hasTarget:bool = "_markerEntity != null && _markerEntity.hasComponent('target')")
+	(var flags:number = "hasTarget ? _markerEntity.getComponent('target').flags : 0"
+		 (event "_markerEntity.getComponent('target').evChanged")
+		 (event "_markerEntity.getComponent('target').evFlagsChanged"))
+
+	(var isLocked:bool = "(flags & LOCKABLE_WEAPONS) > 0")
+
+	(var hasHealth:bool = "_markerEntity != null && _markerEntity.hasComponent('health')")
+	(var hpAlive:bool = "hasHealth && _markerEntity.getComponent('health').isAlive"
+		 (event "_markerEntity.getComponent('health').evIsAliveChanged"))
+
+	(var show:bool = "isLocked && hpAlive")
+
+	(block
+		(bind visible "show")
+		(style
+			(position = "absolute")
+			(align = "center|middle")
+		)
+		(controller $Sector
+			(offset="-90")
+			(arc="360")
+			(radius="WOWSBA_SETTINGS.ringRadius + 7")
+			(innerRadius="WOWSBA_SETTINGS.ringRadius + 2")
+			(colors="[WOWSBA_SETTINGS.colorLocked]")
+			(alphas="[1.0]")
+			(ratios=[255])
+		)
+	)
+)

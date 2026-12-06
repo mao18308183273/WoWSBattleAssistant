@@ -1,0 +1,134 @@
+<Window x:Class="WoWSBattleAssistant.Views.ChatPanelWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="小艺 · 对话"
+        Width="360"
+        Height="540"
+        MinWidth="300"
+        MinHeight="380"
+        WindowStyle="None"
+        AllowsTransparency="True"
+        ResizeMode="CanMinimize"
+        Topmost="True"
+        ShowInTaskbar="False"
+        ShowActivated="False"
+        Background="Transparent"
+        WindowStartupLocation="Manual"
+        Opacity="0"
+        UseLayoutRounding="True"
+        SnapsToDevicePixels="True">
+
+    <!-- 需求 7.2：唤醒「小艺小艺」时从右侧弹出的对话小面板。
+         与 LiveBubbleWindow 的区别：这里是**可交互**面板——
+         不能设 WS_EX_NOACTIVATE（否则输入框点不了），
+         用 ShowActivated=False 保证弹出时不抢游戏焦点、点击后可获焦。 -->
+    <Border x:Name="RootBorder"
+            Margin="4"
+            Background="#F20F1117"
+            BorderBrush="#FF38BDF8"
+            BorderThickness="1"
+            CornerRadius="12">
+        <Border.Effect>
+            <DropShadowEffect BlurRadius="12" ShadowDepth="2" Opacity="0.5" Color="Black"/>
+        </Border.Effect>
+
+        <Grid>
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="*"/>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="Auto"/>
+            </Grid.RowDefinitions>
+
+            <!-- ==================== 标题栏 ==================== -->
+            <Grid Grid.Row="0" Background="#33000000" MouseLeftButtonDown="Header_MouseLeftButtonDown">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <StackPanel Orientation="Horizontal" Margin="12,8,0,8" VerticalAlignment="Center">
+                    <!-- 角色徽标：同一个窗口类可实例化为「智驾 AI」或「参谋 AI」 -->
+                    <TextBlock x:Name="TxtRole"
+                               Text="参谋 AI"
+                               Foreground="#FF38BDF8" FontSize="12.5" FontWeight="Bold"
+                               VerticalAlignment="Center" Margin="0,0,8,0"/>
+                    <Ellipse Width="8" Height="8" Fill="#FF34D399" Margin="0,0,7,0"
+                             x:Name="VoiceDot"/>
+                    <TextBlock x:Name="TxtMode"
+                               Foreground="#FFF8FAFC" FontSize="12.5" FontWeight="SemiBold"
+                               VerticalAlignment="Center" Text="语音输入中"/>
+                </StackPanel>
+                <StackPanel Grid.Column="1" Orientation="Horizontal" Margin="0,0,6,0">
+                    <Button x:Name="BtnVoiceToggle" Content="键盘" Click="BtnVoiceToggle_Click"
+                            ToolTip="切换语音 / 键盘输入"
+                            Style="{StaticResource {x:Static ToolBar.ButtonStyleKey}}"
+                            Foreground="#FFC9D1E0" FontSize="11.5" Padding="8,3" Margin="2,0"
+                            Background="Transparent" BorderThickness="0" Cursor="Hand"/>
+                    <Button x:Name="BtnClose" Content="✕" Click="BtnClose_Click"
+                            Style="{StaticResource {x:Static ToolBar.ButtonStyleKey}}"
+                            Foreground="#FFC9D1E0" FontSize="12" Padding="8,3" Margin="2,0"
+                            Background="Transparent" BorderThickness="0" Cursor="Hand"/>
+                </StackPanel>
+            </Grid>
+
+            <!-- ==================== 消息区 ==================== -->
+            <ScrollViewer Grid.Row="1" x:Name="ScrollMessages"
+                          VerticalScrollBarVisibility="Auto" Margin="8,8,4,4">
+                <StackPanel x:Name="PanelMessages" Margin="4,0,8,0"/>
+            </ScrollViewer>
+
+            <!-- ==================== 语音交接状态栏（需求 2026-11-14） ====================
+                 「麦克风交给微信输入法」这套交接的可视化：
+                   · 状态文字：等待唤醒 / 麦克风已交给微信输入法，请在窗口里按 Ctrl+Win 说话 / 正在识别
+                   · 「停止识别」按钮：只在微信输入法捕获阶段出现，点了立刻结束这段录音并归还麦克风。
+                 不用 Visibility 绑定（本项目没有 MVVM），由 ChatPanelWindow.xaml.cs 直接切换。 -->
+            <Border Grid.Row="2" x:Name="HandoffBar" Margin="10,2,10,0" Padding="8,5"
+                    Background="#2210B981" BorderBrush="#5534D399" BorderThickness="1"
+                    CornerRadius="6" Visibility="Collapsed">
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+                    <Ellipse x:Name="HandoffDot" Width="8" Height="8" Fill="#FF34D399"
+                             VerticalAlignment="Center" Margin="0,0,7,0"/>
+                    <TextBlock x:Name="TxtHandoffState" Grid.Column="1"
+                               Text="等待唤醒" Foreground="#FFE2E8F0" FontSize="11.5"
+                               VerticalAlignment="Center" TextTrimming="CharacterEllipsis"
+                               ToolTip="喊一声唤醒词即可开始说话"/>
+                    <Button x:Name="BtnStopListening" Grid.Column="2" Content="停止识别"
+                            Click="BtnStopListening_Click"
+                            Margin="6,0,0,0" Padding="8,2" FontSize="11" Cursor="Hand"
+                            Foreground="#FFFCA5A5" Background="#33EF4444"
+                            BorderBrush="#66EF4444" BorderThickness="1"
+                            ToolTip="结束这次录音（也可以直接按 Esc 关掉微信输入法窗口）"
+                            Visibility="Collapsed"/>
+                </Grid>
+            </Border>
+
+            <!-- ==================== 输入区 ==================== -->
+            <Grid Grid.Row="3" Margin="8,4,8,10">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <TextBox x:Name="TxtInput"
+                         PreviewMouseLeftButtonDown="TxtInput_PreviewMouseLeftButtonDown"
+                         KeyDown="TxtInput_KeyDown"
+                         Background="#33112233"
+                         Foreground="#FFF8FAFC"
+                         BorderBrush="#FF38BDF8"
+                         BorderThickness="1"
+                         Padding="8,6"
+                         FontSize="12.5"
+                         VerticalContentAlignment="Center"
+                         CaretBrush="#FF38BDF8"/>
+                <Button x:Name="BtnSend" Grid.Column="1" Content="发送" Click="BtnSend_Click"
+                        Margin="6,0,0,0" Padding="14,6" FontSize="12.5" Cursor="Hand"
+                        Background="#FF38BDF8" Foreground="White" BorderThickness="0"
+                        IsDefault="True"/>
+            </Grid>
+        </Grid>
+    </Border>
+</Window>

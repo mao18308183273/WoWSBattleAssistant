@@ -29,6 +29,7 @@ import json
 import math
 import os
 import sys
+import time
 from collections import defaultdict
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -42,6 +43,10 @@ except Exception:
 STATS_DIR = os.path.join(HERE, '..', 'stats')
 REPORT_DIR = os.path.join(STATS_DIR, 'reports')
 PROFILE_PATH = os.path.join(STATS_DIR, 'profile.json')
+
+# 结论所需的最少样本局数。由命令行 --min-battles 覆盖（见 main()）。
+# 以前这里是散落的硬编码 3，界面上怎么调都不生效。
+MIN_BATTLES = 3
 
 GRID = 250.0          # 死亡热区网格边长（米）
 
@@ -221,9 +226,9 @@ def learn(reports=None):
                       'text': '场均输出最高的地图：%s（%.0f/局，%d 局）。最差：%s（%.0f/局，%d 局）。'
                               % (best[0].split('/')[-1], best[1], best[3],
                                  worst[0].split('/')[-1], worst[1], worst[3])})
-        if len(maps) >= 3:
+        if len(maps) >= MIN_BATTLES:
             for mp, d, deaths, k in maps:
-                if k < 3:
+                if k < MIN_BATTLES:
                     concl.append({'level': 'weak', 'n': k,
                                   'text': '地图 %s 只有 %d 局样本，结论仅供参考。'
                                           % (mp.split('/')[-1], k)})
@@ -235,9 +240,15 @@ def learn(reports=None):
         rows = []
         for sid, s in ships[:6]:
             hr = (s['hits'] / s['shots']) if s['shots'] else None
+            # 命中率必须夹在 0~100%：实测有舰船出现 1706%（hits > shots），
+            # 说明源数据口径不一致（推测 hits 统计含副炮/鱼雷，shots 只统计主炮）。
+            # 直接显示会让人以为统计坏了，所以夹紧并显式标注异常。
+            if hr is not None and (hr > 1.0 or hr < 0.0):
+                hr_txt = '数据异常(%.0f%%)' % (max(0.0, min(hr, 99.0)) * 100)
+            else:
+                hr_txt = ('%.0f%%' % (hr * 100)) if hr is not None else '无数据'
             rows.append('船id%s：场均输出 %.0f，场均阵亡 %.1f，命中率 %s'
-                        % (sid, s['damage'] / s['n'], s['deaths'] / s['n'],
-                           ('%.0f%%' % (hr * 100)) if hr is not None else '无数据'))
+                        % (sid, s['damage'] / s['n'], s['deaths'] / s['n'], hr_txt))
         concl.append({'level': 'info', 'n': len(ships), 'text': '分舰表现 —— ' + '；'.join(rows)})
 
     # 6) 开局 aggressiveness
@@ -301,7 +312,16 @@ def to_text(result):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--apply', action='store_true', help='写入 stats/profile.json')
+    # --min-battles：界面上的"最少样本局数"要能传进来。
+    # 以前阈值散落在脚本里硬编码（n>=3 等处），界面怎么调都不生效。
+    ap.add_argument('--min-battles', type=int, default=3,
+                    help='结论所需的最少样本局数（默认 3）')
     a = ap.parse_args()
+
+    # 把阈值注入到模块级常量，供 learn()/conclusions 使用
+    global MIN_BATTLES
+    MIN_BATTLES = max(1, int(a.min_battles))
+
     res = learn()
     print(to_text(res))
     if a.apply:
@@ -311,8 +331,14 @@ def main():
             if isinstance(o, defaultdict):
                 return dict(o)
             raise TypeError
+        # 附带阈值与生成时间，便于下次分析时判断画像是否还新鲜
+        res_meta = dict(res)
+        res_meta['_meta'] = {
+            'generatedAt': time.strftime('%Y-%m-%d %H:%M:%S'),
+            'minBattles': MIN_BATTLES,
+        }
         with open(PROFILE_PATH, 'w', encoding='utf-8') as f:
-            json.dump(res, f, ensure_ascii=False, indent=1, default=default)
+            json.dump(res_meta, f, ensure_ascii=False, indent=1, default=default)
         print()
         print('画像已写入：%s' % PROFILE_PATH)
     return 0

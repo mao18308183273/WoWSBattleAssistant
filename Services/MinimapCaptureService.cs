@@ -30,7 +30,9 @@ public static class MinimapCaptureService
         public bool HoldAlt { get; set; } = true;
 
         /// <summary>先把小地图放大到最大再截（截完自动缩回）。默认关：直接截渲染结果最稳。</summary>
-        public bool ZoomToMax { get; set; } = false;
+        // 默认放大后再截（用户反馈"小地图没有自动放大来截"）：缩放档位推满
+    // 后名条/血量会放大很多，AI 识别准确率明显更高。
+    public bool ZoomToMax { get; set; } = true;
 
         /// <summary>放大/缩小各按几次（到顶/到底即停，多按无害）。</summary>
         public int ZoomPresses { get; set; } = 8;
@@ -190,9 +192,11 @@ public static class MinimapCaptureService
 
             if (opt.HoldAlt)
             {
-                GameInputHelper.HoldAlt();
+                // 先置位再按：万一 HoldAlt 内部中途抛异常（P/Invoke 失败等），
+                // finally 里也能看到 altDown=true 去补一次抬起，不会把 Alt 留在按下状态。
                 altDown = true;
                 result.UsedAlt = true;
+                GameInputHelper.HoldAlt();
                 Thread.Sleep(opt.AltSettleMs);
             }
 
@@ -205,21 +209,38 @@ public static class MinimapCaptureService
         }
         finally
         {
-            // 恢复顺序：先松 Alt（避免放大态下 Alt 组合键误触发），再缩回小地图
+            // 恢复顺序：先松 Alt（避免放大态下 Alt 组合键误触发），再缩回小地图。
+            //
+            // 【为什么每一步都要单独 try】
+            // finally 里只要有一句抛异常，后面的恢复动作就**全部跳过**了：
+            // 以前 ReleaseAlt() 直接写在 finally 里，一旦它失败（P/Invoke 被拒/句柄异常），
+            // 松 Alt 之后的"缩回小地图"和 ReleaseAll 都不执行 —— 游戏会卡在
+            // "Alt 一直按着 + 小地图放大"的状态，用户鼠标点不动、地图也缩不回来。
+            // 所以这里每步独立 try，最后再无条件 ReleaseAll() 兜底。
+            //
+            // 另外：这段时间 Alt 是**我们**按着的，全局热键的语义会跟着变
+            // （不带 Alt 的组合全部收不到 WM_HOTKEY，带 Alt 的组合则可能被误触发），
+            // 所以抓图期间调用方不要依赖热键 —— 见 ShellWindow.CaptureMinimapAsync 的说明。
             if (altDown)
             {
-                GameInputHelper.ReleaseAlt();
-                Thread.Sleep(60);
+                try { GameInputHelper.ReleaseAlt(); } catch (Exception ex) { AppLog.Warn("松 Alt 失败: " + ex.Message); }
+                try { Thread.Sleep(60); } catch { }
             }
             if (zoomed)
             {
-                for (int i = 0; i < opt.ZoomPresses + 2; i++)
+                try
                 {
-                    GameInputHelper.SendMinus(hwnd);
-                    Thread.Sleep(opt.PressDelayMs);
+                    for (int i = 0; i < opt.ZoomPresses + 2; i++)
+                    {
+                        GameInputHelper.SendMinus(hwnd);
+                        Thread.Sleep(opt.PressDelayMs);
+                    }
                 }
+                catch (Exception ex) { AppLog.Warn("小地图缩回失败: " + ex.Message); }
             }
-            GameInputHelper.ReleaseAll();
+
+            // 最后兜底：把可能被按住的键全部抬起（SentInput 失败也不抛）
+            try { GameInputHelper.ReleaseAll(); } catch (Exception ex) { AppLog.Warn("ReleaseAll 失败: " + ex.Message); }
         }
     }
 

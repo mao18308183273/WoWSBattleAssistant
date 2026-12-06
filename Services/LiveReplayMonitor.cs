@@ -7,29 +7,43 @@ using System.Text.Json;
 namespace WoWSBattleAssistant.Services;
 
 /// <summary>
-/// 实时回放流监视器 —— 本项目目前信息量最大的一条数据通路。
+/// 回放流监视器 —— 注意：**它给不了实时数据**。
 ///
-/// 【为什么需要它】
-/// ModsAPI 被官方裁剪过：battle 模块只剩 5 个方法，Player 对象 9 个字段里没有
-/// position / isVisible，Lesta/BigWorld/camera 全部不可达 → 运行时拿不到任何坐标。
-/// 但游戏会把服务端下发的**完整战场记录**持续写进 replays\temp.wowsreplay，
-/// 里面逐 tick 记录了所有舰船的位置与航向。只读这个文件，不需要 mod、不碰内存、
-/// 也**不受游戏版本更新影响**（mod 每次版本更新都要重装，这条路不会）。
+/// 【重要更正（2026-11-08 复核）】
+/// 本类早期注释写的是"游戏会把战场记录**持续**写进 replays\temp.wowsreplay"，
+/// 这个说法是**错的**，实测已两次否证：
+///   · Tools\replay_live.py 开头就记着 2026-10-24 的实测结论："对局中不存在
+///     temp.wowsreplay，只有打完才落盘"
+///   · 2026-11-08 再次复核：replays\temp.wowsreplay 存在但 **0 字节**
+/// 也就是说，回放**只在对局结束后**才完整，本类只能做"局后复盘"，
+/// 不能用于对局中的实时判断。真正的实时数据走 ModsAPI 探针（ProbeDataMonitor）。
+///
+/// 【为什么还留着它】
+/// 局后复盘仍然有价值：回放里有**逐 tick 的完整 float32 坐标**，是当前唯一能把
+/// "坐标换算公式"验证到高精度的数据源（用它投影到地图底图上统计压岛率，
+/// 20 张图 18 张成立、压岛率中位 0.0169%）。所以它现在的定位是
+/// **离线标定与校验工具**，不是实时数据通路。
 ///
 /// 【做法】
-/// 启动 Tools\replay_live.py 的 --watch 模式（纯标准库，零依赖），它增量解析
-/// temp.wowsreplay 并持续把战场快照写成 JSON；本类定时读这个 JSON，
-/// 翻译成一段可以直接喂给 AI 的中文文本。
+/// 启动 Tools\replay_live.py 的 --watch 模式（纯标准库，零依赖），它解析
+/// 已落盘的回放并写成 JSON；本类定时读这个 JSON，翻译成可喂给 AI 的中文文本。
 /// </summary>
 public sealed class LiveReplayMonitor : IDisposable
 {
     /// <summary>
-    /// ★ 回放坐标单位 → 米的换算系数（1 坐标单位 = 8.15 米）。
-    /// 标定过程见 Tools/coord_scale.py：利用 PositionEvent.speed（单位 km/h）
-    /// 与坐标差分交叉验证，并用"舰船速度上限""地图尺寸"两个独立物理量复核。
-    /// 这个系数错了会让所有距离和飞行时间差近一倍。
+    /// ★ 回放坐标单位 → 米的换算系数（1 世界单位 = 10 米，精确值）。
+    ///
+    /// 【为什么是 10.0】用 entity-id 把探针 JSON 的 mapPosition 与同名局回放的
+    /// world x/z 配对 5 局后回归：mapX = 0.5 + worldX/(border_km*100)，
+    /// 残差精确为 0，反解 span 全为整数 1200/800/1000/1600 单位（=12/8/10/16 km）。
+    /// 推导过程见 Tools/coord_scale.py 顶部注释与 Tools/_research_minimap/README.md §2.2。
+    ///
+    /// 【不要改回 8.15】那是早期用 PositionEvent.speed 差分反解的值：相邻帧位移
+    /// 只有 0.03~0.09 单位，量化噪声把结果系统性拉低。用它算出的距离和飞行时间
+    /// 会比真值小 18.5%（要乘 10/8.15 = 1.227 才回到真值），提前量与射程判断随之全错。
+    /// Python 侧唯一权威定义是 coord_scale.K_METERS，两边必须保持同一个值。
     /// </summary>
-    public const double K_METERS = 8.15;
+    public const double K_METERS = 10.0;
 
     /// <summary>快照 JSON 的落地位置（放在程序目录下，避免权限问题）。</summary>
     public string SnapshotPath { get; }
@@ -198,7 +212,7 @@ public sealed class LiveReplayMonitor : IDisposable
         sb.AppendLine();
         sb.AppendLine($"敌方 {foes.Count} 艘：");
         // 按离自己的距离由近到远 —— 威胁最大的排前面
-        foreach (var f in foes.OrderBy(f => Dist(f.X, f.Z, ox, oz)))
+        foreach (var f in foes.OrderBy(f => DistMeters(f.X, f.Z, ox, oz)))
             sb.AppendLine("  " + Describe(f, ox, oz, false));
 
         if (s.Lineup?.Enemy?.Count > 0)
@@ -224,23 +238,58 @@ public sealed class LiveReplayMonitor : IDisposable
         if (Math.Abs(s.Yaw) > 0.0001)
             sb.Append($"　航向约 {(s.Yaw * 180.0 / Math.PI):0}°");
 
-        var d = Dist(s.X, s.Z, ox, oz);
+        // 当前血量：这是回放属性流带来的新能力（以前只有上限）。
+        // 没有上限就不算百分比，直接给绝对值并注明"上限未知"，避免给出误导性的比例。
+        if (s.Health.HasValue)
+        {
+            sb.Append($"　血量 {s.Health.Value:0}");
+            if (s.DamageTaken is > 0)
+                sb.Append($"（累计承伤 {s.DamageTaken.Value:0}）");
+        }
+
+        // 可见性：对敌方才有意义。false 时明确写"未点亮"，
+        // 提醒 AI 不要在"看不见的敌人"身上给具体位置建议。
+        if (s.Visible.HasValue && !isAlly)
+            sb.Append(s.Visible.Value ? "　已点亮" : "　未点亮");
+
+        // 实际配置：只挑 AI 决策用得上的几项，完整 37 项塞进去会淹没重点。
+        // 这些名字能区分"防空特化/副炮特化/鱼雷特化"，比舰船类型标签更准。
+        if (s.Config is { Count: > 0 })
+        {
+            var picks = new List<string>();
+            foreach (var key in new[] { "主炮", "副炮", "防空", "鱼雷" })
+            {
+                if (s.Config.TryGetValue(key, out var v) && !string.IsNullOrEmpty(v))
+                    picks.Add($"{key}={v}");
+            }
+            if (picks.Count > 0) sb.Append("　配置(").Append(string.Join(" ", picks)).Append(')');
+        }
+
+        // 排序只关心单调性，用世界单位直接比即可（不必先换成米）
+        var d = DistMeters(s.X, s.Z, ox, oz);
         if (d >= 1)
             sb.Append($"　距我 {d:0} 米").Append('（').Append(Direction(s.X - ox, s.Z - oz)).Append('）');
         return sb.ToString();
     }
 
-    private static double Dist(double x, double z, double ox, double oz)
-        => Math.Sqrt((x - ox) * (x - ox) + (z - oz) * (z - oz));
+    /// <summary>
+    /// 两点的直线距离，**换算成米**。
+    /// 以前这里直接返回世界单位却标注成"米"，等于默认 1 单位 = 1 米，
+    /// 把所有距离低估到十分之一；换算系数统一走 K_METERS。
+    /// </summary>
+    private static double DistMeters(double x, double z, double ox, double oz)
+        => Math.Sqrt((x - ox) * (x - ox) + (z - oz) * (z - oz)) * K_METERS;
 
-    private const double K_Meters = K_METERS;
+    /// <summary>方位判定的"附近"半径（世界单位；30 单位 = 300 米）。</summary>
+    private const double NearbyRadiusUnits = 30.0;
 
-    /// <summary>中文方位（东西在前；dz 记为北）。</summary>
+    /// <summary>中文方位（东西在前；dz 记为北）。阈值用世界单位，与 K_METERS 解耦。</summary>
     private static string Direction(double dx, double dz)
     {
-        if (Math.Abs(dx) < 30 && Math.Abs(dz) < 30) return "附近";
-        var ns = dz > 30 ? "北" : dz < -30 ? "南" : "";
-        var ew = dx > 30 ? "东" : dx < -30 ? "西" : "";
+        const double r = NearbyRadiusUnits;
+        if (Math.Abs(dx) < r && Math.Abs(dz) < r) return "附近";
+        var ns = dz > r ? "北" : dz < -r ? "南" : "";
+        var ew = dx > r ? "东" : dx < -r ? "西" : "";
         return ew + ns;
     }
 
@@ -270,6 +319,42 @@ public sealed class LiveReplayMonitor : IDisposable
         public int? Relation { get; set; }
         public string? Name { get; set; }
         public long? ShipGlobalId { get; set; }
+
+        // ---- 血量与伤害（2026-10-24 从回放属性流标定出来的）----
+        // 以前回放只能给坐标；现在还能给"当前血量"，这对"A谁快死了/该集火谁"是决定性的。
+        // 血量上限**不在**属性流里，要配合舰船知识库或模组 maxHealth 才能算百分比。
+
+        /// <summary>当前血量（回放属性流 prop=28，实测 17/17 艘都能取到）。</summary>
+        public double? Health { get; set; }
+
+        /// <summary>累计承受伤害（prop=29，单调递增）。</summary>
+        public double? DamageTaken { get; set; }
+
+        /// <summary>累计造成伤害（prop=30，通常只有自己/少数实体有）。</summary>
+        public double? DamageDealt { get; set; }
+
+        /// <summary>
+        /// 是否被我方视野看到（prop=20 的视野列表，只有自己 relation=0 会发）。
+        /// 这是"谁被点亮"的权威判定，比从小地图截图猜可靠得多。
+        /// null = 本局没拿到视野快照。
+        /// </summary>
+        public bool? Visible { get; set; }
+
+        // ---- 舰船实际配置（2026-10-24 从 EntityMethod pickle 的 shipComponents 解出）----
+        // 这是"敌方到底装了什么"的权威答案：游戏自己记的部件名，
+        // 比查静态数据库可靠（数据库不知道玩家装了什么配件/舰长技能）。
+
+        /// <summary>
+        /// 提炼过的关键配置（中文键：主炮/副炮/防空/鱼雷/船体/引擎/消耗品/雷达/舰载机）。
+        /// 值形如 "A_Artillery" / "AB1_Torpedoes" —— 是游戏内部的部件配置名。
+        /// </summary>
+        public Dictionary<string, string>? Config { get; set; }
+
+        /// <summary>完整部件表（37 项左右，含 artillery/atba/airDefense/hull/engine/...）。</summary>
+        public Dictionary<string, string>? ShipComponents { get; set; }
+
+        /// <summary>舰船参数集 id（配件/改造会改它，可用来区分同型舰的不同装配）。</summary>
+        public long? ShipParamsId { get; set; }
     }
 
     public sealed class LineupInfo
@@ -283,6 +368,12 @@ public sealed class LiveReplayMonitor : IDisposable
         public string? Name { get; set; }
         public long? ShipGlobalId { get; set; }
         public int? Relation { get; set; }
+
+        /// <summary>实际部件配置（artillery/atba/airDefense/torpedoes/hull/engine/abilities/radars/flightControl）。</summary>
+        public Dictionary<string, string>? Config { get; set; }
+
+        /// <summary>参数集 id。</summary>
+        public long? ShipParamsId { get; set; }
     }
 
     public void Dispose()

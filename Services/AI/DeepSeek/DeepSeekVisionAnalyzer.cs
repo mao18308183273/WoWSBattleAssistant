@@ -28,6 +28,26 @@ namespace WoWSBattleAssistant.Services.AI.DeepSeek;
 public sealed class DeepSeekVisionAnalyzer : IAIBattleAnalyzer
 {
     private const string BaseHost = "https://chat.deepseek.com";
+
+    // ---- 浏览器指纹头（值以 2026-10-31 真实抓包为准，来源 /tmp/dsreq/log.requests.json）----
+    //
+    // 【x-client-bundle-id】抓包实测 = "com.deepseek.chat"（不是 com.deepseek.chat-web-prod）。
+    //   前端 main.js 模块 40093 的映射：brand==="dseek" ? "com.deepseek.chat.nov" : "com.deepseek.chat"
+    //   网页端 chat.deepseek.com 属于 deepseek 品牌 → 取 "com.deepseek.chat"。
+    //   之前写死 "com.deepseek.chat-web-prod" 是 2026-09 的旧值，网页端已改。
+    private const string ClientBundleId = "com.deepseek.chat";
+    // 抓包实测 x-client-version = 2.7.0（之前写死 2.5.0，落后两个版本）。
+    private const string ClientVersion = "2.7.0";
+
+    // PoW 响应头名。前端 main.js 模块 84212 原文：
+    //   d=(e,t,n)=>["X-DS-PoW-Response", n(JSON.stringify({algorithm,challenge,salt,answer,signature,target_path}))]
+    //   l=(e,t)   =>["X-DS-Guest-PoW-Response", t(JSON.stringify({salt,answer}))]   ← 未登录访客变体
+    // 已登录（带 Bearer token）必须用 X-DS-PoW-Response，且载荷必须带 target_path。
+    // 注意：HTTP 头名大小写不敏感，历史上写成 "x-ds-pow-response" 与之等价、并非故障点；
+    // 这里保持与前端完全一致，只是为了跟抓包逐字对照时不出歧义。
+    // 真正的载荷格式（字段与顺序）与前端 btoa(JSON.stringify(...)) 逐字节一致，已实测比对通过。
+    private const string PowHeaderName = "X-DS-PoW-Response";
+
     private const string UserAgent =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) " +
         "Chrome/151.0.0.0 Safari/537.36 Edg/151.0.0.0";
@@ -40,6 +60,63 @@ public sealed class DeepSeekVisionAnalyzer : IAIBattleAnalyzer
     private readonly string _cookie;
     private readonly bool _thinkingEnabled;
     private readonly string _modelType; // 2026-09 合并升级：默认 "default"（统一模型），旧识图模式为 "vision"
+
+    // ---- 轻量纯文本通道的会话状态 ----
+    //
+    // 结构化调用（点亮决策等）在对局中会连续触发多次，每次新建会话会拖慢并浪费，
+    // 所以这里记住会话 id + 最后一条消息 id，后续用 parent_message_id 续接同一段对话。
+    // 这也顺带让 AI 记得本局上下文（"这局我开的是 X"），决策更连贯。
+    private static string? _textSessionId;
+    private static string? _textParentMessageId;
+
+    // ---- 设备标识 ----
+    //
+    // 抓包实证：网页端对**每一个** /api/ 请求都带 x-device-id + x-device-model，
+    // 并且 POST /api/v0/users/auth_token/check_device 的 body 也是 {device_id, device_model}。
+    // 这两个头是服务端风控（risk control）的一部分，缺失会被判为"无头客户端"。
+    //
+    // device_id 必须是**稳定**的 UUID（网页端存在 IndexedDB 里长期复用），
+    // 所以这里从设置里读；没有就生成一个并回写，保证同一台机器每次请求都用同一个 id。
+    // device_model 网页端抓包是空字符串，保持一致。
+    private string _deviceId = "";
+    private const string DeviceModel = "";
+    // static：本进程是否已登记过设备。
+    // 网页端是"页面加载时登记一次"，这里对应"本进程首次分析时登记一次"——
+    // 分析器每次分析都会 new 一个实例，用实例字段会导致每轮分析都多打一个请求。
+    private static bool _deviceReported;
+
+    /// <summary>稳定的设备 ID（UUID v4 形态），首次使用时生成并持久化。</summary>
+    private string DeviceId
+    {
+        get
+        {
+            if (!string.IsNullOrWhiteSpace(_deviceId)) return _deviceId;
+            _deviceId = SettingsStore.Load().DeepSeekDeviceId ?? "";
+            if (!IsValidDeviceId(_deviceId))
+            {
+                _deviceId = Guid.NewGuid().ToString("D");
+                try
+                {
+                    var s = SettingsStore.Load();
+                    s.DeepSeekDeviceId = _deviceId;
+                    SettingsStore.Save(s);
+                    AppLog.Info("已生成 DeepSeek 设备标识 (device_id)。");
+                }
+                catch (Exception ex)
+                {
+                    AppLog.Warn("保存 DeepSeek device_id 失败（本次仍可继续）: " + ex.Message);
+                }
+            }
+            return _deviceId;
+        }
+    }
+
+    /// <summary>校验 device_id 是否为 UUID 形态（前端模块 55652 的正则是同样的 UUID 校验）。</summary>
+    private static bool IsValidDeviceId(string? id)
+    {
+        if (string.IsNullOrWhiteSpace(id)) return false;
+        return Guid.TryParse(id, out _);
+    }
 
     private static readonly HttpClient Http = CreateClient();
 
@@ -124,19 +201,23 @@ public sealed class DeepSeekVisionAnalyzer : IAIBattleAnalyzer
             if (request.LineupImage != null && string.IsNullOrWhiteSpace(request.LineupImageBase64))
                 request.LineupImageBase64 = ScreenCaptureService.EncodeToBase64(request.LineupImage);
 
+            // 没截图也要能分析：只靠文本上下文（阵容 / 地图 / 天气 / 时长 / 实时数据 / 战绩）。
+            // 以前这里直接抛异常，导致"没框选小地图 → 每局分析都失败"，日志里只反复报
+            // "缺少小地图截图"，看起来像 AI 坏了。
             if (string.IsNullOrWhiteSpace(request.ImageBase64))
-                throw new InvalidOperationException("缺少小地图截图。");
+                AppLog.Warn("DeepSeek：未提供小地图截图，本次为纯文本分析（精度略降）。");
 
             var systemPrompt = string.IsNullOrWhiteSpace(request.SystemPrompt)
                 ? DefaultSystemPrompt : request.SystemPrompt;
             var userText = BuildUserPrompt(request);
             var prompt = systemPrompt + "\n\n" + userText;
 
-            // 收集图片(阵容在前,小地图在后)
+            // 收集图片(阵容在前,小地图在后)；没有图就发纯文本
             var images = new List<(byte[] bytes, string name)>();
             if (!string.IsNullOrWhiteSpace(request.LineupImageBase64))
                 images.Add((Convert.FromBase64String(request.LineupImageBase64), "lineup.png"));
-            images.Add((Convert.FromBase64String(request.ImageBase64), "minimap.png"));
+            if (!string.IsNullOrWhiteSpace(request.ImageBase64))
+                images.Add((Convert.FromBase64String(request.ImageBase64), "minimap.png"));
 
             // ===== 同局上下文记忆（不落盘）=====
             // DeepSeek 网页端本身会记忆会话：只要复用同一个 chat_session_id 并在
@@ -210,6 +291,115 @@ public sealed class DeepSeekVisionAnalyzer : IAIBattleAnalyzer
         }
     }
 
+    // ===== 轻量纯文本 / 结构化输出 =====
+
+    /// <summary>
+    /// 轻量纯文本补全：复用同一套 chat_session，不带图。
+    ///
+    /// 【为什么不另写一条 HTTP 链路】
+    /// ChatWithImagesAsync 的 images 传空列表时，行为就是"纯文本对话"：
+    /// 设备登记 → 复用会话 → 跳过上传 → completion PoW → SSE。
+    /// 走同一条链路能复用会话（parent_message_id 续接）、复用 Token 刷新、
+    /// 复用 SSE 解析，不必维护第二份协议代码（那是最容易漂移的地方）。
+    /// </summary>
+    public async Task<AiTextResult> CompleteTextAsync(
+        string systemPrompt,
+        string userPrompt,
+        CancellationToken ct = default)
+    {
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var result = new AiTextResult { ProviderName = ProviderName };
+        try
+        {
+            EnsureToken();
+
+            var prompt = string.IsNullOrWhiteSpace(systemPrompt)
+                ? userPrompt
+                : systemPrompt + "\n\n" + userPrompt;
+
+            // 复用本进程内的会话，避免每次结构化调用都新开一段网页对话。
+            // 结构化调用比较频繁（点亮决策可能一局十几次），新开会话会拖慢并浪费。
+            var chat = await ChatWithImagesAsync(prompt, new List<(byte[], string)>(),
+                thinkingEnabled: false, onChunk: null, ct,
+                sessionId: _textSessionId, parentMessageId: _textParentMessageId);
+            _textSessionId = chat.SessionId;
+            _textParentMessageId = chat.MessageId;
+
+            result.Success = true;
+            result.Content = chat.Content;
+            result.SessionId = chat.SessionId;
+            result.Elapsed = sw.Elapsed;
+            return result;
+        }
+        catch (OperationCanceledException)
+        {
+            result.Success = false;
+            result.Error = "已取消。";
+            return result;
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warn($"DeepSeek 纯文本补全失败: {ex.Message}");
+            result.Success = false;
+            result.Error = ex.Message;
+            result.Elapsed = sw.Elapsed;
+            return result;
+        }
+    }
+
+    /// <summary>
+    /// 流式纯文本补全（对话面板用）：把 onChunk 透传给 SSE 解析，会话同样复用。
+    /// 这样面板能"逐字出字"，而不是等整段生成完再一次性蹦出来。
+    /// </summary>
+    public async Task<AiTextResult> CompleteTextStreamAsync(
+        string systemPrompt, string userPrompt, Action<string>? onChunk, CancellationToken ct = default)
+    {
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var result = new AiTextResult { ProviderName = ProviderName };
+        try
+        {
+            EnsureToken();
+            var prompt = string.IsNullOrWhiteSpace(systemPrompt)
+                ? userPrompt
+                : systemPrompt + "\n\n" + userPrompt;
+
+            var chat = await ChatWithImagesAsync(prompt, new List<(byte[], string)>(),
+                thinkingEnabled: false, onChunk: onChunk, ct,
+                sessionId: _textSessionId, parentMessageId: _textParentMessageId);
+            _textSessionId = chat.SessionId;
+            _textParentMessageId = chat.MessageId;
+
+            result.Success = true;
+            result.Content = chat.Content;
+            result.SessionId = chat.SessionId;
+            result.Elapsed = sw.Elapsed;
+            return result;
+        }
+        catch (OperationCanceledException)
+        {
+            result.Success = false;
+            result.Error = "已取消。";
+            return result;
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warn("DeepSeek 流式补全失败: " + ex.Message);
+            result.Success = false;
+            result.Error = ex.Message;
+            result.Elapsed = sw.Elapsed;
+            return result;
+        }
+    }
+
+    /// <summary>结构化输出调用（抽取→校验→纠偏重试→降级）。</summary>
+    public Task<StructuredResult> CompleteStructuredAsync(
+        string systemPrompt,
+        string userPrompt,
+        IReadOnlyList<StructuredSchema> schema,
+        Action<string>? onRaw = null,
+        CancellationToken ct = default)
+        => StructuredCallRunner.RunAsync(CompleteTextAsync, systemPrompt, userPrompt, schema, onRaw, ct);
+
     // ===== 核心流程 =====
 
     /// <summary>上传图片并发起一次视觉对话。可传入已存在的会话 ID 与父消息 ID 实现追问续接，否则新建会话。</summary>
@@ -217,6 +407,16 @@ public sealed class DeepSeekVisionAnalyzer : IAIBattleAnalyzer
         bool thinkingEnabled, Action<string>? onChunk, CancellationToken ct,
         string? sessionId = null, string? parentMessageId = null, bool allowTokenRefresh = true)
     {
+        // 0) 设备登记（网页端在页面加载时先做这一步）
+        //
+        // 抓包实证：POST /api/v0/users/auth_token/check_device
+        //   body = {"device_id":"<uuid>","device_model":""}
+        //   headers 带 x-device-id / x-device-model + Authorization
+        //   响应 = {"code":0,...,"biz_data":{"rotate":null}}
+        // 网页端用它把"当前 token 属于哪台设备"登记上去。
+        // 这一步失败不阻断（best-effort），但成功能让后续请求带上合法的设备上下文。
+        await ReportDeviceAsync(ct);
+
         // 1) 创建会话（仅在没有可复用会话时才新建）
         var realSessionId = string.IsNullOrWhiteSpace(sessionId)
             ? await CreateSessionAsync(ct)
@@ -250,7 +450,7 @@ public sealed class DeepSeekVisionAnalyzer : IAIBattleAnalyzer
 
         var req = new HttpRequestMessage(HttpMethod.Post, $"{BaseHost}/api/v0/chat/completion");
         ApplyCommonHeaders(req);
-        req.Headers.TryAddWithoutValidation("x-ds-pow-response", powHeader);
+        req.Headers.TryAddWithoutValidation(PowHeaderName, powHeader);
         var hifDliq = await GetHifAsync("dliq", ct);
         var hifLeim = await GetHifAsync("leim", ct);
         if (hifDliq != null)
@@ -289,6 +489,58 @@ public sealed class DeepSeekVisionAnalyzer : IAIBattleAnalyzer
         return new ChatResult { SessionId = realSessionId, MessageId = messageId, Content = content };
     }
 
+    /// <summary>
+    /// 设备登记：POST /api/v0/users/auth_token/check_device
+    ///
+    /// 抓包实证 body = {"device_id":"&lt;uuid&gt;","device_model":""}，
+    /// 响应 {"code":0,...,"biz_data":{"rotate":null}}。
+    /// 失败不抛异常（best-effort）—— 登记只是补充设备上下文，缺了不影响主链路。
+    /// </summary>
+    private async Task ReportDeviceAsync(CancellationToken ct)
+    {
+        // 每次进程只登记一次即可，避免每轮分析都多打一个请求。
+        if (_deviceReported) return;
+        try
+        {
+            var req = new HttpRequestMessage(HttpMethod.Post,
+                $"{BaseHost}/api/v0/users/auth_token/check_device");
+            ApplyCommonHeaders(req);
+            req.Content = new StringContent(
+                JsonSerializer.Serialize(new { device_id = DeviceId, device_model = DeviceModel }),
+                Encoding.UTF8, "application/json");
+
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            cts.CancelAfter(TimeSpan.FromSeconds(10));
+            using var resp = await Http.SendAsync(req, cts.Token);
+            if (!resp.IsSuccessStatusCode)
+            {
+                AppLog.Warn($"DeepSeek 设备登记失败 HTTP {resp.StatusCode}（已忽略，不影响分析）。");
+                return;
+            }
+            var text = await resp.Content.ReadAsStringAsync(cts.Token);
+            var node = JsonNode.Parse(text);
+            var code = JGet(JGet(node, "data"), "biz_code")?.GetValue<int>()
+                ?? node?["code"]?.GetValue<int>() ?? -1;
+            if (code == 0)
+            {
+                _deviceReported = true;
+                AppLog.Info("DeepSeek 设备登记成功。");
+            }
+            else
+            {
+                AppLog.Warn($"DeepSeek 设备登记返回 code={code}（已忽略，不影响分析）。");
+            }
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            AppLog.Warn("DeepSeek 设备登记超时（已忽略，不影响分析）。");
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warn("DeepSeek 设备登记异常（已忽略，不影响分析）: " + ex.Message);
+        }
+    }
+
     /// <summary>POST /api/v0/chat_session/create → 返回 chat_session_id</summary>
     private async Task<string> CreateSessionAsync(CancellationToken ct)
     {
@@ -296,10 +548,12 @@ public sealed class DeepSeekVisionAnalyzer : IAIBattleAnalyzer
         ApplyCommonHeaders(req);
         req.Content = new StringContent("{}", Encoding.UTF8, "application/json");
         var json = await SendAndReadAsync(req, ct);
-        var data = json["data"] as JsonObject;
-        var biz = data?["biz_data"] as JsonObject;
-        return JGet(JGet(biz, "chat_session"), "id")?.ToString()
-            ?? throw new InvalidOperationException("创建会话失败:未返回 chat_session_id。");
+        var biz = GetBizData(json);
+        // 会话 id 在 data.biz_data.chat_session.id；用 PickDeep 兜住层级变化。
+        var sessionId = PickDeep(biz, "id", "chat_session_id", "session_id");
+        if (string.IsNullOrWhiteSpace(sessionId))
+            throw new InvalidOperationException("创建会话失败:未返回 chat_session_id。");
+        return sessionId;
     }
 
     /// <summary>上传单张图片并轮询确认通过审核。</summary>
@@ -317,21 +571,27 @@ public sealed class DeepSeekVisionAnalyzer : IAIBattleAnalyzer
 
         var req = new HttpRequestMessage(HttpMethod.Post, $"{BaseHost}/api/v0/file/upload_file");
         ApplyCommonHeaders(req);
-        req.Headers.TryAddWithoutValidation("x-ds-pow-response", powHeader);
+        req.Headers.TryAddWithoutValidation(PowHeaderName, powHeader);
         req.Headers.TryAddWithoutValidation("x-model-type", _modelType);
         req.Headers.TryAddWithoutValidation("x-file-size", pngBytes.Length.ToString());
         req.Headers.TryAddWithoutValidation("x-thinking-enabled", thinkingEnabled ? "1" : "0");
         req.Content = multipart;
 
         var json = await SendAndReadAsync(req, ct);
-        var data = json["data"] as JsonObject;
-        var biz = data?["biz_data"] as JsonObject;
-        var fileId = biz?["id"]?.ToString()
-            ?? throw new InvalidOperationException("上传文件失败:未返回 file_id。");
+        var biz = GetBizData(json);
+        // upload_file 的 biz_data 本身就是文件对象（data.biz_data.id），但层级可能变，
+        // 用 PickDeep 同时兼容 biz_data.id 与 biz_data.file.id 等写法。
+        var fileId = PickDeep(biz, "id", "file_id");
+        if (string.IsNullOrWhiteSpace(fileId))
+            throw new InvalidOperationException("上传文件失败:未返回 file_id。");
 
         await PollFileStatusAsync(fileId, ct);
         return fileId;
     }
+
+    /// <summary>取响应信封的 data.biz_data。</summary>
+    private static JsonNode? GetBizData(JsonNode? root)
+        => JGet(JGet(root, "data"), "biz_data");
 
     /// <summary>轮询 fetch_files 直到 SUCCESS 且 audit_result=pass。</summary>
     private async Task PollFileStatusAsync(string fileId, CancellationToken ct)
@@ -344,9 +604,8 @@ public sealed class DeepSeekVisionAnalyzer : IAIBattleAnalyzer
                 $"{BaseHost}/api/v0/file/fetch_files?file_ids={Uri.EscapeDataString(fileId)}");
             ApplyCommonHeaders(req);
             var json = await SendAndReadAsync(req, ct);
-            var data = json["data"] as JsonObject;
-            var biz = data?["biz_data"] as JsonObject;
-            var files = biz?["files"] as JsonArray;
+            var biz = GetBizData(json);
+            var files = JGet(biz, "files") as JsonArray;
             var file = files?.FirstOrDefault();
             if (file is JsonObject fileObj)
             {
@@ -411,9 +670,8 @@ public sealed class DeepSeekVisionAnalyzer : IAIBattleAnalyzer
         req.Content = new StringContent(
             JsonSerializer.Serialize(new { target_path = targetPath }), Encoding.UTF8, "application/json");
         var json = await SendAndReadAsync(req, ct);
-        var data = json["data"] as JsonObject;
-        var biz = data?["biz_data"] as JsonObject;
-        return biz?["challenge"]
+        var biz = GetBizData(json);
+        return JGet(biz, "challenge")
             ?? throw new InvalidOperationException("获取 PoW 挑战失败。");
     }
 
@@ -474,6 +732,15 @@ public sealed class DeepSeekVisionAnalyzer : IAIBattleAnalyzer
                 req.Headers.TryAddWithoutValidation("sec-ch-ua-platform", "\"Windows\"");
                 req.Headers.Referrer = new Uri("https://chat.deepseek.com/");
                 req.Headers.Add("Origin", "https://chat.deepseek.com");
+                // 抓包证据：hif 域名的 CORS 预检
+                //   access-control-request-headers: x-client-bundle-id,x-client-locale,x-client-platform,
+                //                                     x-client-timezone-offset,x-client-version
+                // 说明网页端对 hif 请求同样带这 5 个 client 头，缺了可能被 hif 网关拒。
+                req.Headers.TryAddWithoutValidation("x-client-bundle-id", ClientBundleId);
+                req.Headers.TryAddWithoutValidation("x-client-locale", "zh_CN");
+                req.Headers.TryAddWithoutValidation("x-client-platform", "web");
+                req.Headers.TryAddWithoutValidation("x-client-timezone-offset", TzOffset.ToString());
+                req.Headers.TryAddWithoutValidation("x-client-version", ClientVersion);
 
                 // 独立短超时：hif 域名网络波动时快速失败快速重试，避免挂满共享 HttpClient 的超时
                 using var hifCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -545,6 +812,12 @@ public sealed class DeepSeekVisionAnalyzer : IAIBattleAnalyzer
         string? messageId = null; // 助手消息真实 id（优先）
         string? tempId = null;    // 临时 id（兜底）
         int dataLines = 0;        // 收到的 data 行数（诊断用）
+        var rawSamples = new List<string>();   // 前几行原始 data（协议变更时唯一的证据）
+        var eventSamples = new Dictionary<string, string>();   // 事件名 → 首条 payload（协议变更证据）
+        // 服务端的错误通道：hint / toast（前端 bundle 里 SC/Sf 两个 schema）。
+        // 2026-10-31 抓包确认：正文为空时服务端往往只发 hint{type:"error",content:"..."}，
+        // 我们以前把它当"没有 delta"忽略掉，所以只看到"未返回正文"。
+        string? serverHint = null;
         var sw = System.Diagnostics.Stopwatch.StartNew();
 
         // 总超时 120s：防止服务端保持连接但不下发数据导致永久挂起
@@ -553,6 +826,10 @@ public sealed class DeepSeekVisionAnalyzer : IAIBattleAnalyzer
 
         try
         {
+            // 当前 SSE 事件名。前端 main.js 的 ST.onServerEvent 只对 "delta" 事件做 patch 解析，
+            // "ready" 事件带 response_message_id（助手消息 id，用于 parent_message_id 续接）。
+            var currentEvent = "";
+
             while (!finished)
             {
                 var line = await reader.ReadLineAsync(timeoutCts.Token);
@@ -563,9 +840,9 @@ public sealed class DeepSeekVisionAnalyzer : IAIBattleAnalyzer
 
                 if (line.StartsWith("event:"))
                 {
-                    var ev = line["event:".Length..].Trim();
+                    currentEvent = line["event:".Length..].Trim();
                     // 2026-09 新协议：finish 事件与 close 事件都是流结束信号（旧协议只有 close）
-                    if (ev is "close" or "finish") finished = true;
+                    if (currentEvent is "close" or "finish") finished = true;
                     continue;
                 }
 
@@ -574,10 +851,60 @@ public sealed class DeepSeekVisionAnalyzer : IAIBattleAnalyzer
                 if (payload.Length == 0 || payload == "[DONE]") continue;
                 dataLines++;
 
-                finished |= ProcessSseData(payload, fragments);
+                // 只对 delta 事件做 patch 解析；其它事件（ready/hint/toast/…）的数据结构完全不同，
+                // 混在一起解析会把提示文本当成正文片段追加进去。
+                // （没有 event: 行的老服务端一律当 delta 处理。）
+                // 每个事件名留一条样本：协议一变，"事件名"本身就是关键证据。
+                // 2026-10-31 实测：75 行 data、0 片段，日志里"（没有 delta 事件）"——
+                // 说明服务端不再用 event: delta，而我们只对 delta 做解析。
+                if (eventSamples.Count < 8 && !eventSamples.ContainsKey(currentEvent))
+                    eventSamples[currentEvent] = payload.Length > 300 ? payload[..300] : payload;
 
-                // 抽取助手消息 id：优先用真实 message_id，缺失时用 temporary_id 兜底
-                ExtractMessageId(payload, ref messageId, ref tempId);
+                if (currentEvent is "" or "delta")
+                {
+                    // 协议变更诊断：把前 3 条 delta 的原始 payload 留下来。
+                    if (rawSamples.Count < 3)
+                    {
+                        rawSamples.Add($"[{currentEvent}] " + (payload.Length > 400 ? payload[..400] : payload));
+                    }
+                    finished |= ProcessSseData(payload, fragments);
+                    // 抽取助手消息 id：优先用真实 message_id，缺失时用 temporary_id 兜底
+                    ExtractMessageId(payload, ref messageId, ref tempId);
+                }
+                else if (currentEvent == "ready")
+                {
+                    // ready 事件：{"response_message_id":N,"request_message_id":N,"model_type":"..."}
+                    // 这是续接 parent_message_id 的权威来源（session-migrator README §8 明确要求）。
+                    ExtractReadyMessageId(payload, ref messageId);
+                }
+                else if (currentEvent is "hint" or "toast")
+                {
+                    // hint: {type:"warning"|"error", content, clear_response, finish_reason}
+                    // toast: {content, type, finish_reason}
+                    try
+                    {
+                        var node = JsonNode.Parse(payload) as JsonObject;
+                        var type = node?["type"]?.ToString();
+                        var content = node?["content"]?.ToString();
+                        var fr = node?["finish_reason"]?.ToString();
+                        if (!string.IsNullOrWhiteSpace(content))
+                        {
+                            serverHint = (type == "error" ? "服务端错误：" : "服务端提示：") + content +
+                                         (string.IsNullOrWhiteSpace(fr) ? "" : $"（finish_reason={fr}）");
+                            AppLog.Warn($"DeepSeek {currentEvent}: {serverHint}");
+                        }
+                        if (type == "error") finished = true;   // 出错就别再等了
+                    }
+                    catch { /* 结构不符就忽略，继续等 delta */ }
+                }
+                else if (payload.Contains("\"fragments\"", StringComparison.Ordinal))
+                {
+                    // 事件名变了但结构仍是 v.response.fragments → 照常解析。
+                    // 2026-10-31 实测：75 行 data、0 片段，全是非 delta 事件；这条兜底
+                    // 让"服务端换事件名"不再直接等于"AI 哑了"。
+                    finished |= ProcessSseData(payload, fragments);
+                    ExtractMessageId(payload, ref messageId, ref tempId);
+                }
 
                 // 流式回调：每次处理 SSE 数据后，报告新增的 RESPONSE 内容
                 if (onChunk != null)
@@ -624,9 +951,31 @@ public sealed class DeepSeekVisionAnalyzer : IAIBattleAnalyzer
                 sb.Append(f.Content);
         }
         var text = sb.ToString();
-        text = string.IsNullOrEmpty(text)
-            ? "（DeepSeek 未返回正文,可能已截断。思考链: " + string.Concat(fragments.Where(f => f.Type == "THINK").Select(f => f.Content)) + ")"
-            : text;
+
+        // 【2026-10-31 修复】以前这里把"没解析到正文"包装成一句假答案返回，
+        // 上层完全不知道失败了，用户看到的是"（未返回正文，思考链：）"。
+        // 现在明确抛出 → 调用方标 Success=false → 界面显示可操作的错误。
+        if (string.IsNullOrEmpty(text))
+        {
+            var types = string.Join(",", fragments.GroupBy(f => f.Type)
+                .Select(g => $"{g.Key}×{g.Count()}"));
+            var sampleText = eventSamples.Count > 0
+                ? string.Join(" || ", eventSamples.Select(kv => $"[{kv.Key}] {kv.Value}"))
+                : "（一个 data 事件都没收到）";
+            AppLog.Warn($"DeepSeek 正文为空：{dataLines} 行 data，片段[{types}]，" +
+                        $"事件样本：{sampleText}");
+            if (rawSamples.Count > 0)
+                AppLog.Warn("DeepSeek delta 原始样本：" + string.Join(" || ", rawSamples));
+
+            // 有服务端 hint 就直接把它当错误原因（比"未返回正文"有用得多）
+            if (!string.IsNullOrWhiteSpace(serverHint))
+                throw new InvalidOperationException("DeepSeek 没有返回正文。" + serverHint);
+
+            throw new InvalidOperationException(
+                $"DeepSeek 没有返回正文（收到 {dataLines} 行数据、片段 {(fragments.Count == 0 ? "0" : types)}）。" +
+                "常见原因：登录态过期 / 协议字段变更。原始响应已写入 app.log，可发给开发者定位。");
+        }
+
         return (text, messageId ?? tempId);
     }
 
@@ -638,6 +987,25 @@ public sealed class DeepSeekVisionAnalyzer : IAIBattleAnalyzer
         if (long.TryParse(parentMessageId, out var id)) return id;
         return parentMessageId;
     }
+    /// <summary>
+    /// 从 SSE "ready" 事件里取 response_message_id（助手消息 id）。
+    ///
+    /// 前端 main.js 的 ST.onServerEvent：
+    ///   case "ready": this.onEvent({event:Sk.ready, data:{responseMessageId:e.data.response_message_id, ...}})
+    /// 也就是 ready 事件的 data 顶层就有 response_message_id（不是 v.response.message_id）。
+    /// 这个 id 是续接 parent_message_id 的权威来源 —— 缺了它追问就会另起分支、上下文断掉。
+    /// </summary>
+    private static void ExtractReadyMessageId(string payload, ref string? messageId)
+    {
+        JsonNode? node;
+        try { node = JsonNode.Parse(payload); }
+        catch { return; }
+        if (node is not JsonObject obj) return;
+        var rid = obj["response_message_id"]?.ToString();
+        if (!string.IsNullOrWhiteSpace(rid))
+            messageId = rid;
+    }
+
     /// <summary>从一条 SSE data 里读取助手消息 id（DeepSeek 视觉：v.response.message_id / temporary_id）。</summary>
     private static void ExtractMessageId(string payload, ref string? messageId, ref string? tempId)
     {
@@ -698,7 +1066,12 @@ public sealed class DeepSeekVisionAnalyzer : IAIBattleAnalyzer
         }
 
         // 批量操作
-        if (p == "response" && o == "BATCH" && val is JsonArray batch)
+        //
+        // 前端 main.js 的 SI.parse：BATCH 的 v 是数组，每一项自己带 {p,o,v}，
+        // 子路径会拼上父路径（"父路径/子路径"）。所以 BATCH 里除了状态，
+        // **也可能夹着正文片段** —— 以前这里只看状态、把正文全丢了，
+        // 表现为"模型明明在回答、但界面只拿到零星几个字"。
+        if (o == "BATCH" && val is JsonArray batch)
         {
             bool done = false;
             foreach (var item in batch)
@@ -707,15 +1080,31 @@ public sealed class DeepSeekVisionAnalyzer : IAIBattleAnalyzer
                 if (item is not JsonObject itemObj) continue;
                 var ip = itemObj["p"]?.ToString();
                 if (ip != null) ip = NormalizeDeltaPath(ip);
-                if (ip == "response/status" && itemObj["v"]?.ToString() == "FINISHED")
-                    done = true;
-                if (ip == "quasi_status" && itemObj["v"]?.ToString() == "FINISHED")
+                var io = itemObj["o"]?.ToString();
+                var iv = itemObj["v"];
+
+                // 子路径前缀：父路径非空时拼上（前端 SI.parse 的行为）
+                var full = ip;
+                if (ip != null && !string.IsNullOrEmpty(p) && p != "response")
+                    full = NormalizeDeltaPath(p + "/" + ip);
+
+                if (full != null && ApplyFragmentPatch(full, io, iv, fragments))
                     done = true;
             }
             return done;
         }
 
-        // 新增片段
+        // 单条 patch：片段新增 / 正文追加 / 状态
+        return ApplyFragmentPatch(p, o, val, fragments);
+    }
+
+    /// <summary>
+    /// 应用一条 fragment 相关 patch（路径形如 response/fragments[/{idx}]/content）。
+    /// 返回 true 表示这条 patch 带来了完成信号。
+    /// </summary>
+    private static bool ApplyFragmentPatch(string p, string? o, JsonNode? val, List<Fragment> fragments)
+    {
+        // 新增片段：response/fragments + APPEND + 数组
         if (p == "response/fragments" && o == "APPEND" && val is JsonArray newFrags)
         {
             foreach (var f in newFrags)
@@ -723,19 +1112,57 @@ public sealed class DeepSeekVisionAnalyzer : IAIBattleAnalyzer
             return false;
         }
 
-        // 片段正文追加(无论 o 是否给出,content 默认按追加处理)
-        if (p.EndsWith("/content", StringComparison.Ordinal))
+        // 片段正文追加。
+        //
+        // 【为什么要按路径里的下标定位，而不是一律追加到最后一个片段】
+        // 前端 main.js 的 Sn.write 会把路径按 "/" 拆开解析（数组下标是数字段），
+        // 所以带思考链时正文路径是 response/fragments/0/content（思考）与
+        // response/fragments/1/content（回答）——是两个不同的片段。
+        // 以前这里一律 append 到 fragments[^1]（最后一个），
+        // 于是思考内容被并进了回答片段，输出会夹带一堆思考链文字。
+        var idx = ParseFragmentIndex(p);
+        if (idx >= 0 && p.EndsWith("/content", StringComparison.Ordinal))
+        {
+            if (val != null)
+            {
+                // 下标越界说明该片段还没收到（片段数组是随 delta 陆续下发的），
+                // 这时补一个空片段占位，保证内容不会丢。
+                while (fragments.Count <= idx)
+                    fragments.Add(new Fragment { Type = "RESPONSE", Content = new StringBuilder() });
+                fragments[idx].Content.Append(val.ToString());
+            }
+            return false;
+        }
+
+        // 兜底：只带 /content 结尾但路径里没有下标（老协议）→ 追加到最后一个片段
+        if (idx < 0 && p.EndsWith("/content", StringComparison.Ordinal))
         {
             if (fragments.Count > 0 && val != null)
                 fragments[^1].Content.Append(val.ToString());
             return false;
         }
 
-        // 完成信号
-        if (p == "response/status" && val?.ToString() == "FINISHED")
+        // 完成信号：response/status 或 response/quasi_status = FINISHED
+        if ((p == "response/status" || p == "response/quasi_status")
+            && val?.ToString() == "FINISHED")
             return true;
 
         return false;
+    }
+
+    /// <summary>
+    /// 从路径 response/fragments/{idx}/content 里解析片段下标；不是这个形状返回 -1。
+    /// </summary>
+    private static int ParseFragmentIndex(string p)
+    {
+        // 形如 "response/fragments/0/content"
+        const string prefix = "response/fragments/";
+        if (!p.StartsWith(prefix, StringComparison.Ordinal)) return -1;
+        var rest = p[prefix.Length..];
+        var slash = rest.IndexOf('/');
+        if (slash <= 0) return -1;
+        var numPart = rest[..slash];
+        return int.TryParse(numPart, out var idx) && idx >= 0 ? idx : -1;
     }
 
     /// <summary>归一化 SSE delta 路径：去前导斜杠、点号转斜杠，统一成 "response/fragments" 风格。</summary>
@@ -785,11 +1212,16 @@ public sealed class DeepSeekVisionAnalyzer : IAIBattleAnalyzer
         req.Headers.TryAddWithoutValidation("sec-fetch-site", "same-origin");
         req.Headers.Add("Origin", "https://chat.deepseek.com");
         req.Headers.Referrer = new Uri("https://chat.deepseek.com/");
-        req.Headers.TryAddWithoutValidation("x-client-version", "2.5.0"); // 新版网页 appVersion 仍为 2.5.0
+        req.Headers.TryAddWithoutValidation("x-client-version", ClientVersion);
         req.Headers.TryAddWithoutValidation("x-client-platform", "web");
-        req.Headers.TryAddWithoutValidation("x-client-bundle-id", "com.deepseek.chat-web-prod"); // 2026-09 新版 Production bundle id
+        req.Headers.TryAddWithoutValidation("x-client-bundle-id", ClientBundleId);
         req.Headers.TryAddWithoutValidation("x-client-locale", "zh_CN");
         req.Headers.TryAddWithoutValidation("x-client-timezone-offset", TzOffset.ToString());
+        // x-device-id / x-device-model：前端 main.js 模块 55652 对**所有** /api/ 请求都会附加这两个头
+        // （"x-device-id":deviceId, "x-device-model":deviceModel），且 check_device 接口会带上它们。
+        // 缺少设备标识时服务端风控会把请求判为异常客户端。
+        req.Headers.TryAddWithoutValidation("x-device-id", DeviceId);
+        req.Headers.TryAddWithoutValidation("x-device-model", DeviceModel);
     }
 
     /// <summary>发送请求,读取并校验业务码,返回根 JsonNode。</summary>
@@ -813,12 +1245,38 @@ public sealed class DeepSeekVisionAnalyzer : IAIBattleAnalyzer
         if (code != 0)
         {
             var msg = JGet(JGet(root, "data"), "biz_msg")?.ToString() ?? root["msg"]?.ToString() ?? "";
-            // 40003 = Token 无效或过期，给出明确指引
-            if (code == 40003)
+            // 前端 main.js 模块 21824 的错误码表：
+            //   40002 MISSING_TOKEN / 40003 INVALID_TOKEN / 40029 IP_ACCESS_RESTRICTED
+            //   40300 POW_HEADER_ERROR / 40301 INVALID_POW_RESPONSE
+            //   40303 CHALLENGE_REQUIRED / 40304 CHALLENGE_FAILED
+            switch (code)
             {
-                throw new InvalidOperationException(
-                    $"DeepSeek 授权失败：Token 无效或已过期。\n" +
-                    $"请重新获取 Token：浏览器登录 chat.deepseek.com → F12 → 应用/Application → 本地存储 → 复制 userToken → 粘贴到软件设置。");
+                case 40002:
+                    throw new InvalidOperationException(
+                        "DeepSeek 授权失败：未携带 Token（MISSING_TOKEN）。\n" +
+                        "请在「设置 → AI」填写 DeepSeek Token。");
+                case 40003:
+                    throw new InvalidOperationException(
+                        "DeepSeek 授权失败：Token 无效或已过期（INVALID_TOKEN）。\n" +
+                        "请重新获取 Token：浏览器登录 chat.deepseek.com → F12 → 应用/Application → " +
+                        "本地存储 → chat.deepseek.com → 复制 userToken 的值（不要带引号）→ 粘贴到软件设置。");
+                case 40029:
+                    throw new InvalidOperationException(
+                        "DeepSeek 拒绝了本次请求（IP_ACCESS_RESTRICTED）：当前出口 IP 被风控拦截。\n" +
+                        "可尝试：换网络（开手机热点）、关掉代理后重试，或改用其它 AI 提供方。");
+                case 40300:
+                    throw new InvalidOperationException(
+                        "DeepSeek PoW 校验头被拒（POW_HEADER_ERROR）：求解结果或请求头不被接受。\n" +
+                        "常见原因：Node.js 版本过低导致 PoW 算错。请确认 Node.js 18+ 并重启本程序。");
+                case 40301:
+                    throw new InvalidOperationException(
+                        "DeepSeek PoW 校验失败（INVALID_POW_RESPONSE）：工作量证明答案不正确。\n" +
+                        "请确认 Node.js 18+ 可用（node --version 有输出），然后重试。");
+                case 40303:
+                case 40304:
+                    throw new InvalidOperationException(
+                        "DeepSeek 要求人机验证（CHALLENGE_REQUIRED / CHALLENGE_FAILED）。\n" +
+                        "请在浏览器登录 chat.deepseek.com 并完成一次人机验证，再回到本程序重试。");
             }
             throw new InvalidOperationException($"{req.RequestUri?.AbsolutePath} 业务失败 code={code}: {msg}");
         }
@@ -829,8 +1287,10 @@ public sealed class DeepSeekVisionAnalyzer : IAIBattleAnalyzer
     {
         if (string.IsNullOrWhiteSpace(_token))
             throw new InvalidOperationException(
-                "未配置 DeepSeek Token，请在设置中填写。\n" +
-                "获取方法：浏览器登录 chat.deepseek.com → F12 开发者工具 → 应用/Application → 本地存储/Local Storage → 复制 userToken 值。");
+                "未配置 DeepSeek Token，请在「设置 → AI」填写。\n" +
+                "获取方法：浏览器登录 chat.deepseek.com → F12 开发者工具 → 应用/Application → " +
+                "本地存储/Local Storage → chat.deepseek.com → 复制 userToken 的值（不要带引号）。\n" +
+                "（若不想折腾网页端，也可以在「设置 → AI」把提供方切换为【智谱 GLM】或【通义千问】，只需填 API Key。）");
     }
 
     /// <summary>尝试用 Cookie 从 /api/v0/users/current 自动获取 Token。</summary>
@@ -852,6 +1312,11 @@ public sealed class DeepSeekVisionAnalyzer : IAIBattleAnalyzer
             req.Headers.TryAddWithoutValidation("sec-fetch-site", "same-origin");
             req.Headers.Add("Origin", "https://chat.deepseek.com");
             req.Headers.Referrer = new Uri("https://chat.deepseek.com/");
+            req.Headers.TryAddWithoutValidation("x-client-version", ClientVersion);
+            req.Headers.TryAddWithoutValidation("x-client-platform", "web");
+            req.Headers.TryAddWithoutValidation("x-client-bundle-id", ClientBundleId);
+            req.Headers.TryAddWithoutValidation("x-client-locale", "zh_CN");
+            req.Headers.TryAddWithoutValidation("x-client-timezone-offset", TzOffset.ToString());
 
             using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             cts.CancelAfter(TimeSpan.FromSeconds(10));
@@ -867,9 +1332,9 @@ public sealed class DeepSeekVisionAnalyzer : IAIBattleAnalyzer
             var code = bizCodeNode?.GetValue<int>() ?? root["code"]?.GetValue<int>();
             if (code != 0) return null;
             // 兼容多种 token 位置：data.biz_data.token / data.user.token / data.token
-            return JGet(JGet(JGet(root, "data"), "biz_data"), "token")?.ToString()
-                ?? JGet(JGet(JGet(root, "data"), "user"), "token")?.ToString()
-                ?? JGet(JGet(root, "data"), "token")?.ToString();
+            // 抓包实证：data.biz_data.token 是当前实际位置。
+            return PickDeep(JGet(root, "data"), "token")
+                ?? JGet(JGet(JGet(root, "data"), "user"), "token")?.ToString();
         }
         catch { return null; }
     }
@@ -890,6 +1355,11 @@ public sealed class DeepSeekVisionAnalyzer : IAIBattleAnalyzer
             req.Headers.UserAgent.ParseAdd(UserAgent);
             req.Headers.Add("Origin", "https://chat.deepseek.com");
             req.Headers.Referrer = new Uri("https://chat.deepseek.com/");
+            req.Headers.TryAddWithoutValidation("x-client-version", ClientVersion);
+            req.Headers.TryAddWithoutValidation("x-client-platform", "web");
+            req.Headers.TryAddWithoutValidation("x-client-bundle-id", ClientBundleId);
+            req.Headers.TryAddWithoutValidation("x-client-locale", "zh_CN");
+            req.Headers.TryAddWithoutValidation("x-client-timezone-offset", TzOffset.ToString());
 
             using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             cts.CancelAfter(TimeSpan.FromSeconds(10));
@@ -902,11 +1372,15 @@ public sealed class DeepSeekVisionAnalyzer : IAIBattleAnalyzer
             // 兼容新协议(2026-09)：错误码在 data.biz_code；旧协议在顶层 code
             var code = JGet(JGet(root, "data"), "biz_code")?.GetValue<int>() ?? root["code"]?.GetValue<int>();
             if (code != 0) return (false, null, null);
-            // 优先 data.biz_data（旧协议），兼容 data.user（新协议）
-            var user = JGet(JGet(root, "data"), "biz_data") ?? JGet(JGet(root, "data"), "user");
-            if (user is not JsonObject userObj) return (false, null, null);
-            var userId = userObj["id"]?.ToString() ?? userObj["user_id"]?.ToString();
-            var plan = userObj["plan"]?.ToString() ?? JGet(JGet(userObj, "chat"), "plan")?.ToString();
+            // 抓包实证：用户信息在 data.biz_data（id / token / email / chat 等）。
+            var dataNode = JGet(root, "data");
+            var biz = JGet(dataNode, "biz_data") ?? JGet(dataNode, "user");
+            var userId = biz is JsonObject userObj
+                ? userObj["id"]?.ToString() ?? userObj["user_id"]?.ToString()
+                : null;
+            var plan = biz is JsonObject u2
+                ? u2["plan"]?.ToString() ?? JGet(JGet(u2, "chat"), "plan")?.ToString()
+                : null;
             return (true, userId, plan);
         }
         catch { return (false, null, null); }
@@ -987,6 +1461,17 @@ public sealed class DeepSeekVisionAnalyzer : IAIBattleAnalyzer
         4.【整局局势与策略】结合小地图双方位置分布（若有红色敌舰）给出整体走向与关键决策（推进/转场/控点/视野/集火）。若敌方未点亮，给出开局预案。
 
         所有建议必须落到本局具体舰船和位置上，禁止与局势无关的通用套话。
+
+        【可选：结构化走位路线】
+        如果本局需要明确的走位建议（开局路线、撤离路线、集结点），在四部分正文之后**另起一行**，
+        追加一个 JSON 代码块。程序会把它画到游戏小地图上，玩家不用读文字就能看到路线。
+        格式（坐标用米，地图中心为 (0,0)，x 向东为正、z 向北为正；拿不到精确坐标时宁可不给，也不要编）：
+        ```json
+        {"routes":[{"label":"开局走位","kind":0,"points":[[-1200,800],[-600,300],[0,-200]]}],
+         "spawns":[{"label":"敌方主力","x":3200,"z":-2400,"enemy":true}]}
+        ```
+        kind：0=建议路线（绿）、1=危险区（红）、2=集结点（蓝）。
+        没有可靠坐标就不输出这个 JSON 块，不要为了凑格式编造坐标。
         """;
 
     private const string RecognitionSystemPrompt =
@@ -1057,6 +1542,14 @@ public sealed class DeepSeekVisionAnalyzer : IAIBattleAnalyzer
         sb.AppendLine($"【本局所有舰船】{req.AllShips}" +
             (req.LineupFromAutoDetect ? "（来自游戏数据，100%准确）" : "（仅供参考，可能有误，请以阵容图为准）"));
         sb.AppendLine();
+
+        // 地图/天气/时长/人数：tempArenaInfo.json 里的权威值（与 OpenAI 兼容基类保持一致）
+        if (!string.IsNullOrWhiteSpace(req.BattleContextText))
+        {
+            sb.AppendLine(req.BattleContextText.TrimEnd());
+            sb.AppendLine();
+        }
+
         if (!string.IsNullOrWhiteSpace(req.PlayerThreatText))
             sb.AppendLine(req.PlayerThreatText);
         sb.AppendLine();
@@ -1073,6 +1566,10 @@ public sealed class DeepSeekVisionAnalyzer : IAIBattleAnalyzer
             sb.AppendLine("以上阵容数据和阵营标签由游戏文件精确解析（100%准确），请直接基于此进行分析。威胁评估参考上方玩家战绩清单。");
         else
             sb.AppendLine("请按系统提示要求，结合阵容图自行识别敌我、玩家名和舰船名，完成四部分输出。威胁评估参考上方玩家战绩清单，但如清单与图片不符以图片为准。");
+
+        // 输出纪律 + 工具清单：用户实测"返回值大半是废话，只有最后的 JSON 有用"
+        sb.AppendLine();
+        sb.AppendLine(AiToolProtocol.OutputDiscipline);
         return sb.ToString();
     }
 
@@ -1124,6 +1621,57 @@ public sealed class DeepSeekVisionAnalyzer : IAIBattleAnalyzer
             return sb.ToString();
         }
         return contentNode.ToString();
+    }
+
+    /// <summary>
+    /// 从响应信封里按候选键名深度查找第一个非空值。
+    ///
+    /// 【为什么需要这个】DeepSeek 的响应封装层级会随端点变化：
+    ///   chat_session/create → data.biz_data.chat_session.id
+    ///   create_pow_challenge → data.biz_data.challenge.{...}
+    ///   upload_file        → data.biz_data.id          （扁平！）
+    ///   fetch_files        → data.biz_data.files[]
+    /// 硬编码某一条路径，改一次协议就整条链路断掉（session-migrator README §8 的教训）。
+    /// 这里在 biz_data 子树里按候选名深度查找，容忍层级变化。
+    /// </summary>
+    private static string? PickDeep(JsonNode? bizData, params string[] keyNames)
+    {
+        if (bizData is not JsonObject) return null;
+        foreach (var key in keyNames)
+        {
+            var found = FindKeyDeep(bizData, key, 0);
+            if (!string.IsNullOrWhiteSpace(found)) return found;
+        }
+        return null;
+    }
+
+    /// <summary>在 JSON 子树里按深度上限查找某个键的字符串值（带环保护）。</summary>
+    private static string? FindKeyDeep(JsonNode? node, string key, int depth)
+    {
+        if (node is null || depth > 6) return null;
+
+        if (node is JsonObject obj)
+        {
+            if (obj.TryGetPropertyValue(key, out var direct) && direct is not null)
+            {
+                var s = direct.ToString();
+                if (!string.IsNullOrWhiteSpace(s)) return s;
+            }
+            foreach (var kv in obj)
+            {
+                var found = FindKeyDeep(kv.Value, key, depth + 1);
+                if (!string.IsNullOrWhiteSpace(found)) return found;
+            }
+        }
+        else if (node is JsonArray arr)
+        {
+            foreach (var item in arr)
+            {
+                var found = FindKeyDeep(item, key, depth + 1);
+                if (!string.IsNullOrWhiteSpace(found)) return found;
+            }
+        }
+        return null;
     }
 
     /// <summary>安全索引：仅当节点是 JSON 对象时才取键，否则返回 null（?.只防 null 不防类型错误，避免 "The node must be of type 'JsonObject'"）。</summary>

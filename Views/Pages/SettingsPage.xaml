@@ -1,0 +1,685 @@
+<UserControl x:Class="WoWSBattleAssistant.Views.Pages.SettingsPage"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             Background="Transparent">
+
+    <!--
+      设置页（四个选项卡）：主要设置 / 语音设置 / 自适应迭代 / 其他设置。
+      改成独立 UserControl 而不是在主窗口代码里用 C# 拼 UI ——
+      设置项会越来越多，代码拼 UI 改一次要动一堆行号，XAML 至少能看清结构。
+
+      所有控件只在「保存」时统一写回 AppSettings，避免边填边写导致半截配置落盘。
+    -->
+
+    <TabControl x:Name="Tabs" Background="Transparent" BorderThickness="0" Padding="0">
+
+        <!-- 1. 主要设置：二级标签分组，避免一个长页面滚很久 -->
+        <TabItem Header="主要设置">
+            <Grid>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="*"/>
+                    <RowDefinition Height="Auto"/>
+                </Grid.RowDefinitions>
+
+                <TabControl Grid.Row="0" Background="Transparent" BorderThickness="0" Padding="0">
+                    <TabItem Header="AI 模型">
+                        <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="2,10,2,10">
+                            <StackPanel>
+
+                    <!-- AI 模型 -->
+                    <TextBlock Text="AI 模型" Style="{StaticResource SettingsSectionTitle}"/>
+
+                    <TextBlock Text="AI 提供方" Style="{StaticResource SettingsLabel}"/>
+                    <ComboBox x:Name="CmbProvider" Width="320" HorizontalAlignment="Left"
+                              SelectionChanged="CmbProvider_SelectionChanged">
+                        <ComboBoxItem Content="智谱 GLM-4V（国内直连，最稳）" Tag="Glm"/>
+                        <ComboBoxItem Content="阿里通义千问 VL（国内直连）" Tag="Qwen"/>
+                        <ComboBoxItem Content="DeepSeek 官方 API（deepseek-flash / deepseek-v4-pro，支持看图）" Tag="DeepSeekApi"/>
+                        <ComboBoxItem Content="自定义 OpenAI 兼容端点（Kimi / MiniMax / MiMo / GLM-5.3…）" Tag="CustomOpenAi"/>
+                        <ComboBoxItem Content="DeepSeek 视觉（网页版逆向，需登录态，免费但易限流）" Tag="DeepSeek"/>
+                    </ComboBox>
+
+                    <!-- 自动保存与 Key 验证的可见反馈（用户反馈"填完没反应"） -->
+                    <TextBlock x:Name="TxtAiSaveStatus" Style="{StaticResource SettingsHint}"
+                               Text="" Margin="0,6,0,0" TextWrapping="Wrap" MaxWidth="640"
+                               HorizontalAlignment="Left"/>
+
+                    <!-- DeepSeek 官方 API（推荐：无网页限流，战斗中高频调用更稳） -->
+                    <StackPanel x:Name="PanelDeepSeekApi" Margin="0,12,0,0" Visibility="Collapsed">
+                        <TextBlock Text="DeepSeek API Key（sk- 开头）" Style="{StaticResource SettingsLabel}"/>
+                        <PasswordBox x:Name="PbDsApiKey" Width="420" HorizontalAlignment="Left"/>
+                        <TextBlock Text="模型" Style="{StaticResource SettingsLabel}"/>
+                        <ComboBox x:Name="CmbDsApiModel" Width="280" HorizontalAlignment="Left"
+                                  IsEditable="True">
+                            <ComboBoxItem Content="deepseek-flash · 支持看图（服务端推荐）" Tag="deepseek-flash"/>
+                            <ComboBoxItem Content="deepseek-v4-pro · 推理更强" Tag="deepseek-v4-pro"/>
+                        </ComboBox>
+                        <TextBlock Style="{StaticResource SettingsHint}" TextWrapping="Wrap" MaxWidth="640"
+                                   HorizontalAlignment="Left"
+                                   Text="到 https://platform.deepseek.com → API keys 创建。走官方 /chat/completions，无网页会话与风控限制，可以发得更勤、更详细；deepseek-flash 支持看图。"/>
+                    </StackPanel>
+
+                    <!-- 自定义 OpenAI 兼容端点（对应 DSH 的"接入自定义模型"） -->
+                    <StackPanel x:Name="PanelCustomOpenAi" Margin="0,12,0,0" Visibility="Collapsed">
+                        <TextBlock Text="Base URL（写到 /v1 为止）" Style="{StaticResource SettingsLabel}"/>
+                        <TextBox x:Name="TxtCustomBase" Width="420" HorizontalAlignment="Left"/>
+                        <TextBlock Text="API Key" Style="{StaticResource SettingsLabel}"/>
+                        <PasswordBox x:Name="PbCustomKey" Width="420" HorizontalAlignment="Left"/>
+                        <TextBlock Text="模型名" Style="{StaticResource SettingsLabel}"/>
+                        <TextBox x:Name="TxtCustomModel" Width="320" HorizontalAlignment="Left"/>
+                        <CheckBox x:Name="ChkCustomVision" Content="该模型支持看图（带阵容/小地图截图）"
+                                  Foreground="#FFC9D1E0" Margin="0,8,0,4"/>
+                        <TextBlock Style="{StaticResource SettingsHint}" TextWrapping="Wrap" MaxWidth="640"
+                                   HorizontalAlignment="Left"
+                                   Text="示例：https://api.moonshot.cn/v1 + kimi-k3；https://api.minimax.chat/v1 + minimax-m3.1-flash；GLM-5.3 用 https://open.bigmodel.cn/api/paas/v4 + glm-5.3-flash。只要是 OpenAI 兼容的 /chat/completions 就能接。"/>
+                    </StackPanel>
+
+                    <!-- 智谱 -->
+                    <StackPanel x:Name="PanelGlm" Margin="0,12,0,0" Visibility="Collapsed">
+                        <TextBlock Text="GLM API Key" Style="{StaticResource SettingsLabel}"/>
+                        <PasswordBox x:Name="PbGlmKey" Width="420" HorizontalAlignment="Left"/>
+                        <TextBlock Text="GLM 模型" Style="{StaticResource SettingsLabel}"/>
+                        <ComboBox x:Name="CmbGlmModel" Width="240" HorizontalAlignment="Left"/>
+                        <TextBlock Style="{StaticResource SettingsHint}"
+                                   Text="到 https://bigmodel.cn 注册 → 控制台 → API Keys 创建。glm-4v-plus 识图更准但更贵。"/>
+                    </StackPanel>
+
+                    <!-- 通义 -->
+                    <StackPanel x:Name="PanelQwen" Margin="0,12,0,0" Visibility="Collapsed">
+                        <TextBlock Text="通义 API Key" Style="{StaticResource SettingsLabel}"/>
+                        <PasswordBox x:Name="PbQwenKey" Width="420" HorizontalAlignment="Left"/>
+                        <TextBlock Text="通义 模型" Style="{StaticResource SettingsLabel}"/>
+                        <ComboBox x:Name="CmbQwenModel" Width="240" HorizontalAlignment="Left"/>
+                        <TextBlock Style="{StaticResource SettingsHint}"
+                                   Text="到阿里云百炼 https://bailian.console.aliyun.com 开通并创建 API Key。"/>
+                    </StackPanel>
+
+                    <!-- DeepSeek -->
+                    <StackPanel x:Name="PanelDeepSeek" Margin="0,12,0,0" Visibility="Collapsed">
+                        <TextBlock Text="DeepSeek Token（authorization，去掉 Bearer 前缀）"
+                                   Style="{StaticResource SettingsLabel}"/>
+                        <Grid Width="520" HorizontalAlignment="Left">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <PasswordBox x:Name="PbDsToken" Grid.Column="0" Margin="0,0,8,0"/>
+                            <Button x:Name="BtnVerifyToken" Grid.Column="1" Content="验证"
+                                    Padding="12,5" Click="BtnVerifyToken_Click"
+                                    Background="{StaticResource AccentBrush}" Foreground="#FF0B1220"/>
+                        </Grid>
+                        <TextBlock x:Name="TxtTokenStatus" Style="{StaticResource SettingsHint}" Text=""/>
+
+                        <TextBlock Text="DeepSeek Cookie（整行。填了才能自动刷新过期的 Token）"
+                                   Style="{StaticResource SettingsLabel}"/>
+                        <TextBox x:Name="TxtDsCookie" Width="520" Height="56" HorizontalAlignment="Left"
+                                 AcceptsReturn="True" TextWrapping="Wrap"
+                                 VerticalScrollBarVisibility="Auto" FontSize="10.5"/>
+
+                        <CheckBox x:Name="ChkDsThinking" Content="启用思考模式（更慢，但推理质量略好）"
+                                  Foreground="#FFC9D1E0" Margin="0,8,0,6"/>
+
+                        <TextBlock Text="模型类型" Style="{StaticResource SettingsLabel}"/>
+                        <ComboBox x:Name="CmbDsModelType" Width="280" HorizontalAlignment="Left">
+                            <ComboBoxItem Content="default · 统一模型（新版推荐）" Tag="default"/>
+                            <ComboBoxItem Content="vision · 旧识图模式（兼容回退）" Tag="vision"/>
+                        </ComboBox>
+
+                        <TextBlock Style="{StaticResource SettingsHint}"
+                                   Text="获取方式：① 推荐装油猴脚本一键提取 Token+Cookie；② 手动 F12 → Network → 任意 /api/v0 请求 → Headers 里复制 authorization 与 cookie。"/>
+                    </StackPanel>
+                            </StackPanel>
+                        </ScrollViewer>
+                    </TabItem>
+
+                    <TabItem Header="目录与模组">
+                        <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="2,10,2,10">
+                            <StackPanel>
+
+                    <!-- 目录设置 -->
+                    <TextBlock Text="目录设置" Style="{StaticResource SettingsSectionTitle}"/>
+
+                    <TextBlock Text="战舰数据 JSON（945 艘，约 33MB）" Style="{StaticResource SettingsLabel}"/>
+                    <Grid Width="600" HorizontalAlignment="Left">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBox x:Name="TxtShipDataPath" Grid.Column="0" Margin="0,0,8,0"/>
+                        <Button Grid.Column="1" Content="浏览…" Padding="12,5"
+                                Click="BtnBrowseShipData_Click" Margin="0,0,8,0"/>
+                        <Button Grid.Column="2" Content="重新加载" Padding="12,5"
+                                Click="BtnReloadDatabase_Click"/>
+                    </Grid>
+                    <TextBlock x:Name="TxtShipDataStatus" Style="{StaticResource SettingsHint}" Text=""/>
+
+                    <TextBlock Text="游戏安装目录（含 bin、replays 的那个文件夹）"
+                               Style="{StaticResource SettingsLabel}"/>
+                    <Grid Width="600" HorizontalAlignment="Left">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBox x:Name="TxtGamePath" Grid.Column="0" Margin="0,0,8,0"/>
+                        <Button Grid.Column="1" Content="浏览…" Padding="12,5"
+                                Click="BtnBrowseGameFolder_Click" Margin="0,0,8,0"/>
+                        <Button Grid.Column="2" Content="自动检测" Padding="12,5"
+                                Click="BtnAutoDetectGame_Click"/>
+                    </Grid>
+                    <TextBlock x:Name="TxtGamePathStatus" Style="{StaticResource SettingsHint}" Text=""/>
+
+                    <!-- 实时数据模组管理：以前这块只有外部脚本，界面里找不到入口，
+                         而自助排障页却写着"到设置安装模组"（死链）。 -->
+                    <TextBlock Text="实时数据模组" Style="{StaticResource SettingsSectionTitle}"/>
+                    <TextBlock x:Name="TxtProbeModStatus" Style="{StaticResource SettingsHint}"
+                               Text="检查中…" TextWrapping="Wrap"/>
+                    <StackPanel Orientation="Horizontal" Margin="0,6,0,0">
+                        <Button Content="📦 安装 / 修复" Padding="12,5"
+                                Click="BtnInstallProbeMod_Click" Margin="0,0,8,0"/>
+                        <Button Content="🗑 卸载" Padding="12,5"
+                                Click="BtnUninstallProbeMod_Click" Margin="0,0,8,0"/>
+                        <Button Content="📂 打开模组目录" Padding="12,5"
+                                Click="BtnOpenProbeDir_Click"/>
+                    </StackPanel>
+                    <TextBlock Style="{StaticResource SettingsHint}"
+                               Text="这个模组只往 res_mods 里放一个 Python 文件，不修改游戏本体。它提供：当前血量、是否被点亮、朝向、世界坐标、实际部件配置。安装后需重启游戏才会加载。"/>
+
+                    <TextBlock Text="Python 解释器（可选，用于局后扫回放/个人画像）"
+                               Style="{StaticResource SettingsLabel}"/>
+                    <Grid Width="600" HorizontalAlignment="Left">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBox x:Name="TxtPythonPath" Grid.Column="0" Margin="0,0,8,0"/>
+                        <Button Grid.Column="1" Content="浏览…" Padding="12,5" Click="BtnBrowsePython_Click"/>
+                    </Grid>
+                    <TextBlock Style="{StaticResource SettingsHint}"
+                               Text="留空会自动探测 PATH 上的 python。扫描脚本是纯标准库实现，任何 Python 3.7+ 都能跑。"/>
+                            </StackPanel>
+                        </ScrollViewer>
+                    </TabItem>
+
+                    <TabItem Header="战绩与查询">
+                        <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="2,10,2,10">
+                            <StackPanel>
+
+                    <!-- 战绩查询 -->
+                    <TextBlock Text="玩家战绩查询" Style="{StaticResource SettingsSectionTitle}"/>
+
+                    <TextBlock Text="接口后端" Style="{StaticResource SettingsLabel}"/>
+                    <ComboBox x:Name="CmbApiBackend" Width="280" HorizontalAlignment="Left">
+                        <ComboBoxItem Content="Shinoaki（推荐，支持国服）" Tag="Shinoaki"/>
+                        <ComboBoxItem Content="WG 官方 API（不支持国服/俄服）" Tag="WgPublic"/>
+                        <ComboBoxItem Content="Vortex（第三方，支持全服）" Tag="Vortex"/>
+                        <ComboBoxItem Content="WG 官方 + Yuyuko 代理" Tag="WgPublicYuyuko"/>
+                    </ComboBox>
+
+                    <TextBlock Text="游戏服务器" Style="{StaticResource SettingsLabel}"/>
+                    <ComboBox x:Name="CmbServer" Width="160" HorizontalAlignment="Left">
+                        <ComboBoxItem Content="cn（国服）" Tag="cn"/>
+                        <ComboBoxItem Content="asia（亚服）" Tag="asia"/>
+                        <ComboBoxItem Content="eu（欧服）" Tag="eu"/>
+                        <ComboBoxItem Content="na（美服）" Tag="na"/>
+                        <ComboBoxItem Content="ru（俄服）" Tag="ru"/>
+                    </ComboBox>
+
+                    <TextBlock Text="WG application_id" Style="{StaticResource SettingsLabel}"/>
+                    <TextBox x:Name="TxtWgAppId" Width="420" HorizontalAlignment="Left"/>
+
+                    <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
+                        <Button Content="测试战绩接口" Padding="12,5" Click="BtnTestApi_Click"/>
+                        <TextBlock x:Name="TxtApiStatus" Style="{StaticResource SettingsHint}"
+                                   Margin="10,0,0,0" VerticalAlignment="Center" Text=""/>
+                    </StackPanel>
+                            </StackPanel>
+                        </ScrollViewer>
+                    </TabItem>
+
+                    <TabItem Header="对局与自动">
+                        <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="2,10,2,10">
+                            <StackPanel>
+
+                    <!-- 小地图区域 -->
+                    <TextBlock Text="小地图区域" Style="{StaticResource SettingsSectionTitle}"/>
+
+                    <TextBlock x:Name="TxtMinimapRegion" Style="{StaticResource SettingsHint}" Text="未设置"/>
+                    <StackPanel Orientation="Horizontal" Margin="0,4,0,0">
+                        <Button Content="自动检测（推荐）" Padding="12,5" Click="BtnAutoDetectMinimap_Click"
+                                Margin="0,0,8,0"/>
+                        <Button Content="手动框选" Padding="12,5" Click="BtnSelectRegion_Click"/>
+                        <CheckBox x:Name="ChkMinimapHoldAlt" Content="截图时按住 Alt（叠加舰名/血量）"
+                                  Foreground="#FFC9D1E0" Margin="14,0,0,0" VerticalAlignment="Center"/>
+                        <CheckBox x:Name="ChkMinimapZoom" Content="先放大到最大再截"
+                                  Foreground="#FFC9D1E0" Margin="14,0,0,0" VerticalAlignment="Center"/>
+                    </StackPanel>
+                    <TextBlock Style="{StaticResource SettingsHint}"
+                               Text="只需框选一次。之后游戏窗口移动/缩放都会自动按锚点换算，不会截偏。"/>
+
+                    <!-- 自动航行 -->
+                    <TextBlock Text="自动航行" Style="{StaticResource SettingsSectionTitle}"/>
+                    <CheckBox x:Name="ChkAutoPilot" Content="把建议航线交给游戏自带的自动航行（默认开）"
+                              Foreground="#FFC9D1E0" FontSize="12.5" Margin="0,4,0,6"/>
+                    <TextBlock Style="{StaticResource SettingsHint}"
+                               Text="做法是：解析出建议航向后，在小地图上点一下设置航点，之后由游戏自己开船 —— 不注入 W/A/S/D，也不持续干预，你随时可以自己转向或停船。&#10;限制：必须游戏在前台（后台窗口收不到点击）；小地图区域必须先框选；15 秒内不会重复下发航点。"/>
+
+                    <!-- WASD 自动驾驶：默认关闭，风险自负 -->
+                    <TextBlock Text="WASD 自动驾驶（高风险）" Style="{StaticResource SettingsSectionTitle}"/>
+                    <CheckBox x:Name="ChkAutoPilotWasd"
+                              Content="启用 WASD 自动驾驶（程序持续替你转向和控油门）"
+                              Foreground="#FFF87171" FontSize="12.5" Margin="0,4,0,6"/>
+                    <TextBlock Style="{StaticResource SettingsHint}"
+                               Foreground="#FFFCA5A5"
+                               Text="⚠ 这不是模拟一次按键，而是程序持续替你操作船只 —— 属于自动化代打。&#10;Wargaming 对自动化游戏行为按封号处理，风险由你自行承担。&#10;&#10;即使勾选也不会自动开始：还需要按 Ctrl+Alt+F9（或托盘菜单 / 语音「你来开」）显式接管；&#10;按任意 WASD / 空格 / ESC 会立刻退回手动，阵亡/退出对局/游戏失去前台也会自动松手。"/>
+
+                    <!-- 系统提示词 -->
+                    <TextBlock Text="自定义系统提示词" Style="{StaticResource SettingsSectionTitle}"/>
+                    <TextBlock Style="{StaticResource SettingsHint}"
+                               Text="留空使用内置提示词。内置版本约束了「不得编造参数」「消耗品一律视为未知」等硬规则，除非你有明确需求，否则不建议改。"/>
+                    <TextBox x:Name="TxtSystemPrompt" Width="620" Height="110" HorizontalAlignment="Left"
+                             AcceptsReturn="True" TextWrapping="Wrap"
+                             VerticalScrollBarVisibility="Auto" Margin="0,6,0,0"/>
+
+                    <!-- 行动模式出生点知识库 -->
+                    <TextBlock Text="行动模式 · AI 出生点知识库" Style="{StaticResource SettingsSectionTitle}"/>
+                    <TextBlock x:Name="TxtSpawnDbStatus" Style="{StaticResource SettingsHint}" Text=""/>
+                    <TextBlock Style="{StaticResource SettingsHint}"
+                               Text="出生点由服务端下发，运行时拿不到，但每局都会完整写进回放。程序启动时会自动扫描新回放「打一局记一笔」，玩得越多越精确。这里可以导入别人分享的知识库、或导出自己的备份。"/>
+                    <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
+                        <Button Content="立即扫描回放" Padding="12,5" Click="BtnScanSpawnDb_Click" Margin="0,0,8,0"/>
+                        <Button Content="导入知识库…" Padding="12,5" Click="BtnImportSpawnDb_Click" Margin="0,0,8,0"/>
+                        <Button Content="导出知识库…" Padding="12,5" Click="BtnExportSpawnDb_Click" Margin="0,0,8,0"/>
+                        <Button Content="全量重算" Padding="12,5" Click="BtnRebuildSpawnDb_Click"/>
+                    </StackPanel>
+                    <TextBlock x:Name="TxtSpawnDbResult" Style="{StaticResource SettingsHint}" Text=""/>
+                            </StackPanel>
+                        </ScrollViewer>
+                    </TabItem>
+                </TabControl>
+
+                <!-- 保存按钮固定在底部，四个二级标签共用一个保存入口 -->
+                <StackPanel Grid.Row="1" Orientation="Horizontal" Margin="0,10,0,8">
+                    <Button Content="保存全部设置" Padding="20,8" Click="BtnSave_Click"
+                            Background="{StaticResource AccentBrush}" Foreground="#FF0B1220"
+                            FontWeight="SemiBold"/>
+                    <Button Content="恢复默认" Padding="14,8" Margin="10,0,0,0" Click="BtnResetDefaults_Click"/>
+                    <TextBlock x:Name="TxtSaveStatus" Style="{StaticResource SettingsHint}"
+                               Margin="12,0,0,0" VerticalAlignment="Center" Text=""/>
+                </StackPanel>
+            </Grid>
+        </TabItem>
+
+        <!-- 2. 语音设置 -->
+        <TabItem Header="语音设置">
+            <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="2,10,2,10">
+                <StackPanel>
+
+                    <TextBlock Text="语音指令（听）" Style="{StaticResource SettingsSectionTitle}"/>
+                    <CheckBox x:Name="ChkVoiceControl" Content="启用语音指令控制"
+                              Foreground="#FFC9D1E0" FontSize="12.5" Margin="0,4,0,8"/>
+
+                    <!-- 识别引擎三选一（需求 11.2）：sherpa 本地离线（推荐）/ Windows SAPI / 微信输入法桥接 -->
+                    <TextBlock Text="识别引擎" Style="{StaticResource SettingsLabel}"/>
+                    <ComboBox x:Name="CmbSpeechEngine" Width="320" HorizontalAlignment="Left"
+                              SelectionChanged="CmbSpeechEngine_SelectionChanged">
+                        <ComboBoxItem Content="本地 sherpa 离线引擎（自带中文模型，推荐）" Tag="Sherpa"/>
+                        <ComboBoxItem Content="Windows 自带（SAPI，需要中文语音包）" Tag="System"/>
+                        <ComboBoxItem Content="微信输入法（桥接：不占麦克风，无唤醒词）" Tag="WeChat"/>
+                    </ComboBox>
+
+                    <CheckBox x:Name="ChkAutoSelectEngine" Content="自动选择引擎（优先本地 sherpa，不可用时退回 Windows）"
+                              Foreground="#FFC9D1E0" FontSize="12.5" Margin="0,6,0,2"/>
+                    <TextBlock Style="{StaticResource SettingsHint}" TextWrapping="Wrap" MaxWidth="640"
+                               HorizontalAlignment="Left"
+                               Text="勾选后按可用性自动挑引擎：sherpa 能用就用 sherpa，模型缺失/加载失败再退到 Windows SAPI。不勾选则严格使用上面选中的那个，失败只报错不偷偷替换。"/>
+
+                    <TextBlock Text="sherpa 模型目录" Style="{StaticResource SettingsLabel}"/>
+                    <StackPanel Orientation="Horizontal">
+                        <TextBox x:Name="TxtSherpaModelPath" Width="320" HorizontalAlignment="Left"/>
+                        <Button Content="📦 导入模型…" Padding="10,4" Margin="8,0,0,0"
+                                Click="BtnImportSherpaModel_Click"/>
+                    </StackPanel>
+                    <TextBlock x:Name="TxtSherpaStatus" Style="{StaticResource SettingsHint}" Text=""/>
+                    <TextBlock Style="{StaticResource SettingsHint}" TextWrapping="Wrap" MaxWidth="640"
+                               HorizontalAlignment="Left"
+                               Text="模型不进安装包（约 26MB）。首次使用需下载并导入：设置页点「📦 导入模型…」选择解压后的 sherpa-onnx-streaming-zipformer-small-ctc-zh-int8-2025-04-01 目录。缺模型时会自动降级到 Windows 自带引擎。"/>
+
+                    <TextBlock x:Name="TxtVoiceEngine" Style="{StaticResource SettingsHint}" Text=""/>
+
+                    <TextBlock Text="识别严格度（与命令模板的最小相似度，越高越不容易误识别、也越容易漏）"
+                               Style="{StaticResource SettingsLabel}" TextWrapping="Wrap" MaxWidth="640"
+                               HorizontalAlignment="Left"/>
+                    <StackPanel Orientation="Horizontal">
+                        <Slider x:Name="SldThreshold" Width="260" Minimum="0.3" Maximum="0.9"
+                                TickFrequency="0.05" IsSnapToTickEnabled="True"/>
+                        <TextBlock x:Name="TxtThresholdValue" Foreground="#FFC9D1E0" FontSize="12"
+                                   VerticalAlignment="Center" Margin="10,0,0,0" Text="0.55"/>
+                    </StackPanel>
+
+                    <StackPanel Orientation="Horizontal" Margin="0,10,0,0">
+                        <Button Content="🛠 打开 Windows 语音设置" Padding="12,5"
+                                Click="BtnOpenSpeechSettings_Click" Margin="0,0,8,0"/>
+                        <Button Content="🎤 测试麦克风" Padding="12,5" Click="BtnTestMic_Click" Margin="0,0,8,0"/>
+                        <Button Content="🔍 检测 sherpa 模型" Padding="12,5" Click="BtnCheckSherpa_Click"/>
+                    </StackPanel>
+                    <TextBlock x:Name="TxtMicTest" Style="{StaticResource SettingsHint}" Text=""/>
+
+                    <TextBlock Text="唤醒词" Style="{StaticResource SettingsLabel}"/>
+                    <TextBox x:Name="TxtWakeWord" Width="240" HorizontalAlignment="Left"/>
+                    <TextBlock Style="{StaticResource SettingsHint}"
+                               Text="战斗中喊唤醒词 → 助手回应一声 → 接着说你的问题。留空则关闭唤醒。"/>
+
+                    <!-- 语音播报 -->
+                    <TextBlock Text="语音播报（说）" Style="{StaticResource SettingsSectionTitle}"/>
+                    <CheckBox x:Name="ChkVoiceSpeak" Content="把 AI 的建议用语音播报出来"
+                              Foreground="#FFC9D1E0" FontSize="12.5" Margin="0,4,0,8"/>
+
+                    <TextBlock Text="音色（Windows 系统自带 TTS）" Style="{StaticResource SettingsLabel}"/>
+                    <ComboBox x:Name="CmbTtsVoice" Width="320" HorizontalAlignment="Left"/>
+
+                    <TextBlock Text="语速（-10 慢 ~ 10 快）" Style="{StaticResource SettingsLabel}"/>
+                    <StackPanel Orientation="Horizontal">
+                        <Slider x:Name="SldVoiceRate" Width="260" Minimum="-10" Maximum="10"
+                                TickFrequency="1" IsSnapToTickEnabled="True"/>
+                        <TextBlock x:Name="TxtVoiceRateValue" Foreground="#FFC9D1E0" FontSize="12"
+                                   VerticalAlignment="Center" Margin="10,0,0,0" Text="1"/>
+                    </StackPanel>
+
+                    <TextBlock Text="音量" Style="{StaticResource SettingsLabel}"/>
+                    <StackPanel Orientation="Horizontal">
+                        <Slider x:Name="SldVoiceVolume" Width="260" Minimum="0" Maximum="100"
+                                TickFrequency="5" IsSnapToTickEnabled="True"/>
+                        <TextBlock x:Name="TxtVoiceVolumeValue" Foreground="#FFC9D1E0" FontSize="12"
+                                   VerticalAlignment="Center" Margin="10,0,0,0" Text="85"/>
+                    </StackPanel>
+
+                    <StackPanel Orientation="Horizontal" Margin="0,10,0,0">
+                        <Button Content="🔊 试听当前语音" Padding="12,5" Click="BtnTestTts_Click"/>
+                        <TextBlock x:Name="TxtTtsStatus" Style="{StaticResource SettingsHint}"
+                                   Margin="12,0,0,0" VerticalAlignment="Center" Text=""/>
+                    </StackPanel>
+
+                    <TextBlock Style="{StaticResource SettingsHint}" TextWrapping="Wrap" MaxWidth="640"
+                               HorizontalAlignment="Left"
+                               Text="语音播报用 Windows 内置 TTS（离线）。语音识别走本地 sherpa 引擎（离线、不需要系统语音包）；「小艺小艺」这类唤醒词由常开识别 + 文本匹配实现，不额外占 CPU。"/>
+
+                    <Button Content="保存语音设置" Padding="20,8" Click="BtnSave_Click"
+                            HorizontalAlignment="Left" Margin="0,18,0,0"
+                            Background="{StaticResource AccentBrush}" Foreground="#FF0B1220"
+                            FontWeight="SemiBold"/>
+                </StackPanel>
+            </ScrollViewer>
+        </TabItem>
+
+        <!-- 3. 自适应迭代 -->
+        <TabItem Header="自适应迭代">
+            <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="2,10,2,10">
+                <StackPanel>
+                    <TextBlock Text="个人战术画像（从你自己的回放里学习）"
+                               Style="{StaticResource SettingsSectionTitle}"/>
+
+                    <TextBlock Style="{StaticResource SettingsHint}"
+                               Text="不是玄学调参，而是从历史回放里统计**可验证的规律**，每条都带样本数：&#10;· 死亡热区（按 250 米网格累计，找出你真正容易死的坐标）&#10;· 阵亡间隔（开局 rush 还是被收割）&#10;· 承伤结构（AP/HE 占比、谁最克你）&#10;· 地图强弱（逐地图胜率/输出/存活）&#10;· 舰种表现（哪条船在拖后腿）&#10;· 开局行为（抢点流 vs 苟活流）&#10;· 交火距离（你的有效射程）&#10;&#10;样本不足（n&lt;3）时会明确标注，不会拿 1 局数据当结论。"/>
+
+                    <StackPanel Orientation="Horizontal" Margin="0,12,0,8">
+                        <Button Content="立即学习并查看画像" Padding="16,7" Click="BtnRunLearning_Click"/>
+                        <CheckBox x:Name="ChkInjectProfile" Content="把画像注入 AI 分析上下文"
+                                  Foreground="{DynamicResource SecondaryTextBrush}" Margin="14,0,0,0" VerticalAlignment="Center"/>
+                    </StackPanel>
+
+                    <!-- 参数：以前页面上一个可调项都没有，脚本靠硬编码（n>=3、10 局） -->
+                    <TextBlock Text="最少样本局数（低于此数只提示、不下结论）"
+                               Style="{StaticResource SettingsLabel}"/>
+                    <StackPanel Orientation="Horizontal">
+                        <Slider x:Name="SldLearnMinBattles" Width="260" Minimum="1" Maximum="50"
+                                TickFrequency="1" IsSnapToTickEnabled="True"/>
+                        <TextBlock x:Name="TxtLearnMinBattlesValue" Foreground="#FFC9D1E0" FontSize="12"
+                                   VerticalAlignment="Center" Margin="10,0,0,0" Text="3"/>
+                    </StackPanel>
+
+                    <CheckBox x:Name="ChkLearnApplyProfile" Content="把学习结果写入 stats\profile.json（供下次分析复用）"
+                              Foreground="{DynamicResource SecondaryTextBrush}" FontSize="12.5" Margin="0,8,0,0"/>
+
+                    <TextBox x:Name="TxtLearningOutput" Width="640" Height="300" Margin="0,10,0,0"
+                             HorizontalAlignment="Left" IsReadOnly="True" AcceptsReturn="True"
+                             TextWrapping="NoWrap" FontFamily="Consolas" FontSize="10.5"
+                             VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto"/>
+
+                    <TextBlock Text="依赖 Tools\learning_engine.py 与统计目录 stats\reports\（每局回放分析后的产物）。"
+                               Style="{StaticResource SettingsHint}"/>
+                </StackPanel>
+            </ScrollViewer>
+        </TabItem>
+
+        <!-- 4. 其他设置 -->
+        <TabItem Header="其他设置">
+            <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="2,10,2,10">
+                <StackPanel>
+
+                    <TextBlock Text="游戏内叠加与实验" Style="{StaticResource SettingsSectionTitle}"/>
+                    <CheckBox x:Name="ChkEconomyOverlay"
+                              Content="收益浮窗（游戏右上角实时显示本局估算银币/经验，点击穿透不挡瞄准）"
+                              Foreground="#FFC9D1E0" FontSize="12.5" Margin="0,2,0,4"/>
+                    <CheckBox x:Name="ChkMemoryLab"
+                              Content="内存差分实验（只读快照；探针事件发生时自动记录变化的 4KB 页，用于定位起火/进水）"
+                              Foreground="#FFC9D1E0" FontSize="12.5" Margin="0,0,0,2"/>
+                    <TextBlock Style="{StaticResource SettingsHint}" TextWrapping="Wrap" MaxWidth="640"
+                               HorizontalAlignment="Left"
+                               Text="内存差分只读不写，但需要「以管理员身份运行本软件」（游戏是管理员权限时，普通权限进程读不到它的内存）。数据落在 %APPDATA%\WoWSBattleAssistant\memdiff\。"/>
+
+                    <TextBlock Text="主题与外观" Style="{StaticResource SettingsSectionTitle}"/>
+                    <TextBlock Text="主题" Style="{StaticResource SettingsLabel}"/>
+                    <ComboBox x:Name="CmbTheme" Width="200" HorizontalAlignment="Left"
+                              SelectionChanged="CmbTheme_SelectionChanged">
+                        <ComboBoxItem Content="深色（默认）" Tag="dark"/>
+                        <ComboBoxItem Content="浅色" Tag="light"/>
+                    </ComboBox>
+
+                    <TextBlock Text="主色（影响侧栏高亮、标题装饰、主按钮）" Style="{StaticResource SettingsLabel}"/>
+                    <StackPanel Orientation="Horizontal">
+                        <ComboBox x:Name="CmbAccent" Width="200" SelectionChanged="CmbAccent_SelectionChanged">
+                            <ComboBoxItem Content="天蓝（默认）" Tag="#38BDF8"/>
+                            <ComboBoxItem Content="翠绿" Tag="#34D399"/>
+                            <ComboBoxItem Content="琥珀" Tag="#FBBF24"/>
+                            <ComboBoxItem Content="紫罗兰" Tag="#A78BFA"/>
+                            <ComboBoxItem Content="玫红" Tag="#F472B6"/>
+                        </ComboBox>
+                        <TextBlock Style="{StaticResource SettingsHint}" Margin="12,0,0,0"
+                                   VerticalAlignment="Center"
+                                   Text="（主题切换即时生效；强调色随时可改）"/>
+                    </StackPanel>
+
+                    <!-- 全局热键：以前硬编码 F9，和游戏内「发送消息」冲突，
+                         注册成功但按键被游戏吃掉 → 按了没反应。这里改成可选安全组合。 -->
+                    <TextBlock Text="全局热键" Style="{StaticResource SettingsSectionTitle}"/>
+                    <CheckBox x:Name="ChkEnableHotkeys" Content="启用全局热键（关闭后不注册任何热键）"
+                              Foreground="#FFC9D1E0" FontSize="12.5" Margin="0,4,0,6"/>
+
+                    <TextBlock Text="自动驾驶切换键" Style="{StaticResource SettingsLabel}"/>
+                    <StackPanel Orientation="Horizontal">
+                        <ComboBox x:Name="CmbHotkeyPreset" Width="220"
+                                  DisplayMemberPath="Display" SelectedValuePath="Id"
+                                  SelectionChanged="CmbHotkeyPreset_SelectionChanged"/>
+                        <!-- 热键录制（需求 4）：点「录制」后挂低级键盘钩子，玩家按一下组合键就记录下来，
+                             按下的按键会被吃掉（不传给游戏）。ESC 取消，15 秒无按键自动取消。 -->
+                        <Button x:Name="BtnHotkeyRecord" Content="录制"
+                                Padding="12,4" Margin="8,0,0,0" MinWidth="120"
+                                ToolTip="点这里，然后在键盘上按下你想用的组合键（至少带一个 Ctrl / Alt / Shift）。按 ESC 取消。"
+                                Click="BtnHotkeyRecord_Click"/>
+                        <TextBlock x:Name="TxtHotkeyRecordPreview" Style="{StaticResource SettingsHint}"
+                                   Margin="10,0,0,0" VerticalAlignment="Center"
+                                   FontFamily="Consolas" FontSize="11.5" Text=""
+                                   TextWrapping="Wrap" MaxWidth="320"/>
+                    </StackPanel>
+                    <TextBlock x:Name="TxtHotkeyRecordHint" Style="{StaticResource SettingsHint}"
+                               FontSize="10.5" Text="" TextWrapping="Wrap" MaxWidth="640"
+                               HorizontalAlignment="Left" Visibility="Collapsed"/>
+
+                    <StackPanel Orientation="Horizontal" Margin="0,10,0,0">
+                        <Button Content="测试注册" Padding="12,5" Click="BtnTestHotkey_Click"/>
+                        <TextBlock x:Name="TxtHotkeyTestResult" Style="{StaticResource SettingsHint}"
+                                   Margin="12,0,0,0" VerticalAlignment="Center" Text=""
+                                   TextWrapping="Wrap" MaxWidth="540"/>
+                    </StackPanel>
+
+                    <TextBlock Style="{StaticResource SettingsHint}" TextWrapping="Wrap"
+                               Text="如果某个键在游戏里不起作用，多半是被游戏占用，换一个组合。&#10;「测试注册」会立刻尝试注册并马上注销：成功=当前系统可用；提示 1409=已被占用（游戏、其它软件，或本程序自己已注册该组合）；提示参数非法=这个组合本身不合法。&#10;「录制」：按下组合键即记录，按键不会传到游戏；必须至少带一个修饰键（Ctrl / Alt / Shift），不支持 Win 键；ESC 取消，15 秒没按键自动取消。保存或点击「测试注册」后生效。"/>
+
+                    <TextBlock Text="实时分析气泡" Style="{StaticResource SettingsSectionTitle}"/>
+                    <CheckBox x:Name="ChkEnableBubble" Content="启用实时分析气泡"
+                              Foreground="#FFC9D1E0" FontSize="12.5" Margin="0,4,0,6"/>
+                    <CheckBox x:Name="ChkEnableEvents" Content="启用战斗事件智能提示（被集火/阵亡/部件被毁…）"
+                              Foreground="#FFC9D1E0" FontSize="12.5" Margin="0,0,0,6"/>
+                    <CheckBox x:Name="ChkShowSpawnBriefing" Content="开局显示行动模式 AI 出生点简报"
+                              Foreground="#FFC9D1E0" FontSize="12.5" Margin="0,0,0,6"/>
+
+                    <TextBlock Text="气泡字号缩放（4K/高分屏可调大）" Style="{StaticResource SettingsLabel}"/>
+                    <StackPanel Orientation="Horizontal">
+                        <Slider x:Name="SldBubbleFontScale" Width="260" Minimum="0.8" Maximum="2"
+                                TickFrequency="0.1" IsSnapToTickEnabled="True"/>
+                        <TextBlock x:Name="TxtBubbleFontScaleValue" Foreground="#FFC9D1E0" FontSize="12"
+                                   VerticalAlignment="Center" Margin="10,0,0,0" Text="1.0"/>
+                    </StackPanel>
+
+                    <TextBlock Text="叠加层不透明度（太低看不清，太高挡地图）" Style="{StaticResource SettingsLabel}"/>
+                    <StackPanel Orientation="Horizontal">
+                        <Slider x:Name="SldOverlayOpacity" Width="260" Minimum="0.3" Maximum="1"
+                                TickFrequency="0.05" IsSnapToTickEnabled="True"/>
+                        <TextBlock x:Name="TxtOverlayOpacityValue" Foreground="#FFC9D1E0" FontSize="12"
+                                   VerticalAlignment="Center" Margin="10,0,0,0" Text="0.85"/>
+                    </StackPanel>
+
+                    <!-- 小地图抓图：放大 + 按住 Alt 显示舰名，AI 才能读到"谁是谁"。
+                         两个开关在「主要设置 → 小地图位置」那边，这里只放细调参数。 -->
+                    <TextBlock Text="小地图抓图细则" Style="{StaticResource SettingsSectionTitle}"/>
+
+                    <TextBlock Text="放大按键次数（按「+」N 次到最大档）" Style="{StaticResource SettingsLabel}"/>
+                    <StackPanel Orientation="Horizontal">
+                        <Slider x:Name="SldZoomPresses" Width="260" Minimum="1" Maximum="20"
+                                TickFrequency="1" IsSnapToTickEnabled="True"/>
+                        <TextBlock x:Name="TxtZoomPressesValue" Foreground="#FFC9D1E0" FontSize="12"
+                                   VerticalAlignment="Center" Margin="10,0,0,0" Text="8"/>
+                    </StackPanel>
+
+                    <TextBlock Text="按住 Alt 后等待渲染的毫秒数（太小会截到没舰名的帧）"
+                               Style="{StaticResource SettingsLabel}"/>
+                    <StackPanel Orientation="Horizontal">
+                        <Slider x:Name="SldAltSettle" Width="260" Minimum="80" Maximum="800"
+                                TickFrequency="20" IsSnapToTickEnabled="True"/>
+                        <TextBlock x:Name="TxtAltSettleValue" Foreground="#FFC9D1E0" FontSize="12"
+                                   VerticalAlignment="Center" Margin="10,0,0,0" Text="260"/>
+                    </StackPanel>
+                    <TextBlock Style="{StaticResource SettingsHint}"
+                               Text="⚠ 这项会向游戏发送按键（+ / - / Alt），属模拟输入，只在抓图那一瞬间生效，截完立刻恢复。&#10;不想发送按键就把上面两个开关都关掉：退化为纯抓屏（画面里没有舰名，AI 只能按颜色判断敌我）。"/>
+
+                    <!-- AI 采样参数：以前硬编码 0.3 / 4096，用户调不了 -->
+                    <TextBlock Text="AI 高级参数" Style="{StaticResource SettingsSectionTitle}"/>
+                    <TextBlock Text="采样温度（越低越稳、越高越发散；战术建议建议 0.2~0.5）"
+                               Style="{StaticResource SettingsLabel}"/>
+                    <StackPanel Orientation="Horizontal">
+                        <Slider x:Name="SldAiTemp" Width="260" Minimum="0" Maximum="1.5"
+                                TickFrequency="0.1" IsSnapToTickEnabled="True"/>
+                        <TextBlock x:Name="TxtAiTempValue" Foreground="#FFC9D1E0" FontSize="12"
+                                   VerticalAlignment="Center" Margin="10,0,0,0" Text="0.3"/>
+                    </StackPanel>
+
+                    <TextBlock Text="单次回复最大 token（256~32768；太小会截断分析）"
+                               Style="{StaticResource SettingsLabel}"/>
+                    <StackPanel Orientation="Horizontal">
+                        <Slider x:Name="SldAiMaxTokens" Width="260" Minimum="256" Maximum="16384"
+                                TickFrequency="256" IsSnapToTickEnabled="True"/>
+                        <TextBlock x:Name="TxtAiMaxTokensValue" Foreground="#FFC9D1E0" FontSize="12"
+                                   VerticalAlignment="Center" Margin="10,0,0,0" Text="4096"/>
+                    </StackPanel>
+
+                    <TextBlock Text="AI 战术请求最小间隔（秒）" Style="{StaticResource SettingsLabel}"/>
+                    <StackPanel Orientation="Horizontal">
+                        <Slider x:Name="SldTacticalGap" Width="260" Minimum="5" Maximum="120"
+                                TickFrequency="5" IsSnapToTickEnabled="True"/>
+                        <TextBlock x:Name="TxtTacticalGapValue" Foreground="#FFC9D1E0" FontSize="12"
+                                   VerticalAlignment="Center" Margin="10,0,0,0" Text="20"/>
+                    </StackPanel>
+                    <TextBlock Style="{StaticResource SettingsHint}"
+                               Text="事件的事实部分永远立刻显示；这个间隔只限制「让 AI 补一句怎么应对」的频率，防止交火密集时刷爆额度。"/>
+
+                    <!-- ==================== 点亮提示（AI 决策） ==================== -->
+                    <TextBlock Text="点亮提示（AI 决策）" Style="{StaticResource SettingsSectionTitle}"/>
+                    <CheckBox x:Name="ChkSpotAiDecision" Content="点亮提示交给 AI 决定是否弹出"
+                              Foreground="#FFC9D1E0" FontSize="12.5" Margin="0,4,0,6"/>
+                    <CheckBox x:Name="ChkSpotFallback" Content="AI 不可用时降级为本地提示（射程内仍弹一条）"
+                              Foreground="#FFC9D1E0" FontSize="12.5" Margin="0,0,0,6"/>
+
+                    <TextBlock Text="灭点后多久重新点亮才算新交战（秒）" Style="{StaticResource SettingsLabel}"/>
+                    <StackPanel Orientation="Horizontal">
+                        <Slider x:Name="SldSpotSilence" Width="260" Minimum="5" Maximum="180"
+                                TickFrequency="5" IsSnapToTickEnabled="True"/>
+                        <TextBlock x:Name="TxtSpotSilenceValue" Foreground="#FFC9D1E0" FontSize="12"
+                                   VerticalAlignment="Center" Margin="10,0,0,0" Text="45"/>
+                    </StackPanel>
+                    <TextBlock Style="{StaticResource SettingsHint}"
+                               Text="敌舰灭点后又亮起，间隔短于此值视为视野抖动（分线／遮挡／渲染延迟），直接跳过不再问 AI。&#10;这正是「灭点后重新点亮反复消耗资源」的解药——调小更省额度，调大更少漏情报。"/>
+
+                    <TextBlock Text="两次点亮决策最小间隔（秒）" Style="{StaticResource SettingsLabel}"/>
+                    <StackPanel Orientation="Horizontal">
+                        <Slider x:Name="SldSpotGap" Width="260" Minimum="1" Maximum="60"
+                                TickFrequency="1" IsSnapToTickEnabled="True"/>
+                        <TextBlock x:Name="TxtSpotGapValue" Foreground="#FFC9D1E0" FontSize="12"
+                                   VerticalAlignment="Center" Margin="10,0,0,0" Text="8"/>
+                    </StackPanel>
+
+                    <TextBlock Text="单局最多点亮决策次数" Style="{StaticResource SettingsLabel}"/>
+                    <StackPanel Orientation="Horizontal">
+                        <Slider x:Name="SldSpotMaxCalls" Width="260" Minimum="1" Maximum="40"
+                                TickFrequency="1" IsSnapToTickEnabled="True"/>
+                        <TextBlock x:Name="TxtSpotMaxCallsValue" Foreground="#FFC9D1E0" FontSize="12"
+                                   VerticalAlignment="Center" Margin="10,0,0,0" Text="12"/>
+                    </StackPanel>
+                    <TextBlock Style="{StaticResource SettingsHint}"
+                               Text="达到上限后本局不再问 AI。宁可少说也不错说——战术提示刷屏了就等于没有。"/>
+
+                    <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
+                        <Button Content="重置气泡位置" Padding="12,5" Click="BtnResetBubblePos_Click"/>
+                    </StackPanel>
+
+                    <TextBlock Text="小地图路线叠加层" Style="{StaticResource SettingsSectionTitle}"/>
+                    <CheckBox x:Name="ChkEnableRouteOverlay" Content="启用走位路线叠加层"
+                              Foreground="#FFC9D1E0" FontSize="12.5" Margin="0,4,0,6"/>
+                    <TextBlock Style="{StaticResource SettingsHint}"
+                               Text="AI 分析完会把建议路线画在小地图上（点击穿透，不影响操作）。需要先在「主要设置」里框选小地图区域。"/>
+
+                    <TextBlock Text="实时视觉分析" Style="{StaticResource SettingsSectionTitle}"/>
+                    <CheckBox x:Name="ChkEnableRealtimeVision" Content="让 AI 周期性「看」小地图（实时战况点评）"
+                              Foreground="#FFC9D1E0" FontSize="12.5" Margin="0,4,0,6"/>
+                    <TextBlock Style="{StaticResource SettingsHint}"
+                               Text="开启后对局中会定时截一张小地图发给视觉模型，让 AI 根据图 + 实时数据给 2~3 句当前该注意什么，以气泡显示。&#10;注意：每轮都会调用一次视觉模型（比纯文本贵），所以默认关闭；截屏为被动抓屏，不模拟按键、不碰游戏进程。"/>
+
+                    <TextBlock Text="视觉分析间隔（秒）" Style="{StaticResource SettingsLabel}"/>
+                    <StackPanel Orientation="Horizontal">
+                        <Slider x:Name="SldVisionInterval" Width="260" Minimum="30" Maximum="300"
+                                TickFrequency="10" IsSnapToTickEnabled="True"/>
+                        <TextBlock x:Name="TxtVisionIntervalValue" Foreground="#FFC9D1E0" FontSize="12"
+                                   VerticalAlignment="Center" Margin="10,0,0,0" Text="90"/>
+                    </StackPanel>
+
+                    <TextBlock Text="运行日志" Style="{StaticResource SettingsSectionTitle}"/>
+                    <TextBox x:Name="TxtLog" Width="640" Height="150" HorizontalAlignment="Left"
+                             IsReadOnly="True" AcceptsReturn="True" TextWrapping="Wrap"
+                             FontFamily="Consolas" FontSize="10"
+                             VerticalScrollBarVisibility="Auto"/>
+                    <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
+                        <Button Content="刷新" Padding="12,5" Click="BtnRefreshLog_Click" Margin="0,0,8,0"/>
+                        <Button Content="导出日志" Padding="12,5" Click="BtnExportLog_Click" Margin="0,0,8,0"/>
+                        <Button Content="清空日志" Padding="12,5" Click="BtnClearLog_Click"/>
+                    </StackPanel>
+
+                    <Button Content="保存设置" Padding="20,8" Click="BtnSave_Click"
+                            HorizontalAlignment="Left" Margin="0,18,0,8"
+                            Background="{StaticResource AccentBrush}" Foreground="#FF0B1220"
+                            FontWeight="SemiBold"/>
+                </StackPanel>
+            </ScrollViewer>
+        </TabItem>
+    </TabControl>
+</UserControl>

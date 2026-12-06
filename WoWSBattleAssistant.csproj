@@ -2,10 +2,15 @@
 
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
-    <TargetFramework>net10.0-windows</TargetFramework>
+    <!-- TFM 带 Windows SDK 版本：Windows.Graphics.Capture 的 CsWinRT 投影需要它 -->
+    <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
+    <SupportedOSPlatformVersion>10.0.19041.0</SupportedOSPlatformVersion>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <UseWPF>true</UseWPF>
+    <!-- WGC 的 vtable 调用与像素拷贝需要 unsafe -->
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <PlatformTarget>x64</PlatformTarget>
     <RootNamespace>WoWSBattleAssistant</RootNamespace>
     <AssemblyName>WoWSBattleAssistant</AssemblyName>
     <ApplicationIcon>app.ico</ApplicationIcon>
@@ -20,6 +25,23 @@
     <None Remove="WinInstaller\**" />
   </ItemGroup>
 
+  <!-- 排除子代理临时工程（Tools\_tmp_*）：否则里面的 obj/*.cs 会被主项目编译，
+       导致 CS0579 重复的程序集特性。
+
+       【2026-11-14 修复：反斜杠通配符不生效】
+       原来的写法 `Tools\_tmp_*\**` 用的是反斜杠，而 MSBuild 的 ** 通配符只认 `/`，
+       于是 `Tools\_tmp_*\**` 一个文件都匹配不到，排除形同虚设 —— 子代理建的
+       `Tools\_tmp_revenue_test\` 的 obj 里那份 AssemblyInfo.cs 又被主项目编译进来，
+       CS0579 再次出现。这里统一改成正斜杠（MSBuild 在 Windows 上两种都接受，
+       但只有 `/` 能正确参与通配符匹配）。
+       同理把下面几个 Remove 条目一并规范成 `/`。 -->
+  <ItemGroup>
+    <Compile Remove="Tools/_tmp_*/**" />
+    <Page Remove="Tools/_tmp_*/**" />
+    <EmbeddedResource Remove="Tools/_tmp_*/**" />
+    <None Remove="Tools/_tmp_*/**" />
+  </ItemGroup>
+
   <!-- 排除调研工作目录（含临时验证用子项目，不参与主程序编译/发布） -->
   <ItemGroup>
     <Compile Remove="_research_20260927\**" />
@@ -28,15 +50,29 @@
     <None Remove="_research_20260927\**" />
   </ItemGroup>
 
+  <!--
+    排除 Tools\_research_* 调研目录：这些目录里放着各轮调研的探针工程（含带 Main 的 .cs），
+    被主项目一起编译会直接 CS0017「定义了多个入口点」，把整个构建打挂。
+    调研产物（.py/.md/日志）本来也不需要进主程序，按 `_research_20260927` 的同样口径排除。
+  -->
+  <ItemGroup>
+    <Compile Remove="Tools/_research_*/**" />
+    <Page Remove="Tools/_research_*/**" />
+    <EmbeddedResource Remove="Tools/_research_*/**" />
+    <None Remove="Tools/_research_*/**" />
+  </ItemGroup>
+
   <!-- DeepSeek PoW 求解器资源(嵌入到程序集,运行时释放到临时目录) -->
   <ItemGroup>
     <EmbeddedResource Include="Services\AI\DeepSeek\pow_solver.js" />
     <EmbeddedResource Include="Services\AI\DeepSeek\sha3_wasm_bg.wasm" />
   </ItemGroup>
 
-  <!-- 官方 ModsAPI 模组模板（安装时写入 res_mods\PnFMods\WowsBAMod\Main.py） -->
+  <!-- 官方 ModsAPI 模组模板（安装时写入 res_mods\PnFMods\<模组名>\Main.py） -->
   <ItemGroup>
     <EmbeddedResource Include="GameMods\WowsBAMod\Main.py" />
+    <!-- 探针模组：现在实时数据（血量/点亮/坐标/配置）走的是它 -->
+    <EmbeddedResource Include="GameMods\WowsBAProbe\Main.py" />
   </ItemGroup>
 
   <!-- 行动模式「AI 出生点」知识库 + 生成脚本：随程序输出，运行时从 Tools\ 读取 -->
@@ -44,8 +80,74 @@
     <None Include="Tools\spawn_db.json" CopyToOutputDirectory="PreserveNewest" Link="Tools\spawn_db.json" />
     <None Include="Tools\replay_spawn_scan.py" CopyToOutputDirectory="PreserveNewest" Link="Tools\replay_spawn_scan.py" />
   </ItemGroup>
+
+  <!--
+    运行时必需的数据文件：以前只有上面两个被复制，结果
+      · ShipDatabase 加载不到 wows_ships_data_*.json → IsLoaded=false，
+        分析 / 防空评级 / 舰种判断 全部失效，界面只会弹"知识库未加载"；
+      · MinimapTransform 找不到 map_sizes.json → 小地图换算退化成默认边长，
+        叠加层定位跟着一起不准。
+    这些文件都是"只读数据"，随程序输出即可（PreserveNewest 只在源文件更新时才复制）。
+  -->
+  <ItemGroup>
+    <None Include="Tools\wows_ships_data_latest.json"
+          CopyToOutputDirectory="PreserveNewest"
+          Link="Tools\wows_ships_data_latest.json" />
+    <None Include="Tools\_gamedata\data\map_sizes.json"
+          CopyToOutputDirectory="PreserveNewest"
+          Link="Tools\_gamedata\data\map_sizes.json" />
+    <None Include="Tools\learning_engine.py"
+          CopyToOutputDirectory="PreserveNewest"
+          Link="Tools\learning_engine.py" />
+    <None Include="Tools\replay_live.py"
+          CopyToOutputDirectory="PreserveNewest"
+          Link="Tools\replay_live.py" />
+    <None Include="Tools\gun_data.json"
+          CopyToOutputDirectory="PreserveNewest"
+          Link="Tools\gun_data.json" />
+    <None Include="Tools\live_aim.py"
+          CopyToOutputDirectory="PreserveNewest"
+          Link="Tools\live_aim.py" />
+    <None Include="Tools\ship_name_map.json"
+          CopyToOutputDirectory="PreserveNewest"
+          Link="Tools\ship_name_map.json" />
+    <None Include="Tools\coord_scale.py"
+          CopyToOutputDirectory="PreserveNewest"
+          Link="Tools\coord_scale.py" />
+    <!-- 陆地掩码（跨山射击用）：由 Tools\extract_terrain_masks.py 生成，57 张图共约 460KB -->
+    <None Include="Tools\terrain_masks\**\*"
+          CopyToOutputDirectory="PreserveNewest"
+          Link="Tools\terrain_masks\%(RecursiveDir)%(Filename)%(Extension)" />
+  </ItemGroup>
+
+  <!-- 托盘图标：TrayIcon 优先从 Icons\app.ico 读（16/32 都能用），读不到再退回 exe 内嵌图标 -->
+  <ItemGroup>
+    <None Include="Icons\app.ico" CopyToOutputDirectory="PreserveNewest" Link="Icons\app.ico" />
+  </ItemGroup>
   <ItemGroup>
     <PackageReference Include="System.Speech" Version="10.0.11" />
+    <!-- Windows Graphics Capture 需要 D3D11 互操作：用于抓被遮挡的游戏窗口 -->
+    <PackageReference Include="Vortice.Direct3D11" Version="3.6.2" />
+    <PackageReference Include="Vortice.DXGI" Version="3.6.2" />
+    <!--
+      本地离线语音识别（替代 Vosk）。org.k2fsa.sherpa.onnx 是托管封装，
+      会自动带来 org.k2fsa.sherpa.onnx.runtime.win-x64（onnxruntime.dll 17.8MB +
+      sherpa-onnx-c-api.dll 4.3MB），所以不需要另装 ONNX Runtime。
+      模型权重（约 26MB）**故意不进包**：由用户「导入模型」放到
+      %APPDATA%\WoWSBattleAssistant\models\，装到 Program Files 时也没有写权限问题。
+    -->
+    <PackageReference Include="org.k2fsa.sherpa.onnx" Version="2.0.1" />
+    <!-- 麦克风采集：WinMM 的 WaveInEvent 在 x64 下比 WPF 自带 MediaCapture 稳，
+         且能直接拿到 16kHz/16bit/单声道（sherpa 的输入格式）；只用到采集，不放音。 -->
+    <PackageReference Include="NAudio" Version="2.2.1" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Page Remove="MainWindow.xaml" />
+    <Compile Remove="MainWindow.xaml.cs" />
+    <Compile Remove="AimPanel.cs" />
+    <Page Remove="Views\SettingsWindow.xaml" />
+    <Compile Remove="Views\SettingsWindow.xaml.cs" />
   </ItemGroup>
 
 </Project>

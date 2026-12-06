@@ -69,3 +69,17 @@ Tools/wows_ships_data_*.json
 __pycache__/
 Tools/_gamedata/
 stats/reports/
+
+# 需求 6「内部 API 全景」调研产物：文档要入库，插件源码副本/反编译工作区不入库
+!Tools/_research_api/
+Tools/_research_api/_external/
+Tools/_research_api/_work/
+
+# 需求 2「岛屿高度」研究产物：脚本与结论入库，抽出来的游戏原始文件不入库
+!Tools/_research_terrain/
+Tools/_research_terrain/out/
+
+# 本地真实对局抓包、收益测试数据与局部备份（含玩家信息，不入库）
+Tools/_real_battles/
+Tools/_tmp_revenue_test/
+*.broken_*
